@@ -99,6 +99,7 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     parser.add_argument("--recipe", required=True)
+    parser.add_argument("--local-only", action="store_true", help="stage native libraries without a release smoke test")
     args = parser.parse_args()
     target = build.host_target()
     if target != args.target:
@@ -118,6 +119,14 @@ def main():
     for name in ICU:
         filename = archive_name(name, windows)
         copy_archive(native / "icu/lib" / filename, lib / filename)
+    if windows:
+        compiler = os.environ.get("TUKI_LIBJS_CLANG", "clang-cl")
+        builtins = Path(subprocess.check_output([compiler, "--print-file-name=clang_rt.builtins-x86_64.lib"], text=True).strip())
+        copy_archive(builtins, lib / builtins.name)
+        # Include LLVM license for the redistributed compiler-rt archive.
+    headers(ROOT / "third_party/ladybird/AK", stage / "include/ladybird/AK")
+    headers(ROOT / "third_party/ladybird/Libraries", stage / "include/ladybird/Libraries")
+    headers(ROOT / "third_party/llvm/libc", stage / "include/llvm-libc")
     headers(native / "build", stage / "include/generated", ("_deps", "CMakeFiles", "Testing", "target"))
     for name in ("mimalloc", "fast_float", "simdutf", "zmij"):
         dep = native / "build/_deps" / (name + "-src")
@@ -126,6 +135,10 @@ def main():
             headers(dep, stage / "include/dependencies" / name, (".git", "test", "tests", "examples"))
     headers(native / "icu/include", stage / "include/icu")
     notices(stage, native)
+    llvm_license = ROOT / "third_party/llvm/LICENSE.TXT"
+    if not llvm_license.is_file():
+        raise SystemExit("missing LLVM license")
+    shutil.copyfile(llvm_license, stage / "licenses/LLVM-LICENSE.TXT")
 
     # Use the staged archives rather than the CMake archive search paths. The support
     # library exists only to give the test VM a LibCore event loop.
@@ -134,8 +147,9 @@ def main():
         "LIBJS_SMOKE_SUPPORT": str((native / "build").resolve()),
         "CARGO_TARGET_DIR": str((ROOT / "target/smoke").resolve()),
     }
-    subprocess.run(["cargo", "run", "--release", "--manifest-path", str(ROOT / "smoke/Cargo.toml")],
-                   cwd=ROOT, env=env, check=True)
+    if not args.local_only:
+        subprocess.run(["cargo", "run", "--release", "--manifest-path", str(ROOT / "smoke/Cargo.toml")],
+                       cwd=ROOT, env=env, check=True)
 
     manifest = {
         "schema": 1, "ladybird": args.revision, "recipe": args.recipe, "target": target,
@@ -145,6 +159,8 @@ def main():
                   for p in sorted(stage.rglob("*")) if p.is_file()},
     }
     (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if args.local_only:
+        return
     args.output.mkdir(parents=True, exist_ok=True)
     output = args.output / (target + (".zip" if windows else ".tar.gz"))
     pack(stage, output, windows)

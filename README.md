@@ -1,14 +1,37 @@
-# LibJS builds
+# libjs-sys
 
 Prebuilt static native libraries for embedding [Ladybird's LibJS](https://github.com/LadybirdBrowser/ladybird) in Rust applications, maintained by the Tuki project.
 
-[![Build and publish](https://github.com/tukijs/libjs-builds/actions/workflows/release.yml/badge.svg)](https://github.com/tukijs/libjs-builds/actions/workflows/release.yml)
+[![Build and publish](https://github.com/tukijs/libjs-sys/actions/workflows/release.yml/badge.svg)](https://github.com/tukijs/libjs-sys/actions/workflows/release.yml)
 
 This is a build and distribution repository, not a fork of Ladybird. Upstream source is checked out at an exact commit and is not modified. The archives contain the native C++ dependencies of LibJS's Rust API. The Rust engine itself is compiled by the consumer with Cargo from the same upstream revision. There is no Tuki event-loop adapter or precompiled Rust ABI in these releases.
 
+## Cargo integration
+
+```toml
+[dependencies]
+libjs-sys = { git = "https://github.com/tukijs/libjs-sys", rev = "<reviewed commit>" }
+```
+
+The build script defaults to a checksum-pinned release, downloads it once into the Cargo cache, verifies the archive and its manifest, and emits native link instructions. The engine's Rust crates must still be resolved separately from the exact Ladybird revision exposed by `libjs_sys::LADYBIRD_REVISION`. This crate does not supply a VM or install an event loop. Embedders must handle upstream Rust crate build requirements (including `LADYBIRD_LINKS_AK=1` where required) and their own C++ adapter, if any. Cargo build-script metadata exposes `DEP_LIBJS_INCLUDE`, `DEP_LIBJS_LIB`, and `DEP_LIBJS_REVISION` to direct dependents.
+
+The initial lock file intentionally has no release assets. Once the first immutable release is published, run `python3 scripts/pin.py <exact-tag>` and commit the updated lock file. Until then a normal build fails explicitly instead of fetching an unverified latest release. Public download access requires a public repository or an HTTPS mirror.
+
+| Variable | Behavior |
+| --- | --- |
+| `LIBJS_FROM_SOURCE=1` | Build native libraries locally (also available as Cargo feature `from-source`) |
+| `LIBJS_ARCHIVE` | Use a local archive for the target |
+| `LIBJS_ARCHIVE_SHA256` | Explicit checksum for a local archive; required if unpinned |
+| `LIBJS_CACHE_DIR` | Override the default Cargo-home archive cache |
+| `LIBJS_MIRROR` | HTTPS base URL replacing the GitHub releases/download path |
+| `LIBJS_OFFLINE=1` | Disable downloads by this build script |
+| `LIBJS_PYTHON` | Python interpreter used for opt-in source builds |
+
+Source builds are currently host-native only. They need the full native toolchain described below. Prebuilt archives do not require the Python build scripts.
+
 ## Downloads
 
-[Releases](https://github.com/tukijs/libjs-builds/releases) are identified by `libjs-<full upstream SHA>-<recipe hash prefix>`. All five targets must build and pass the Rust embedding smoke test before a release is published.
+[Releases](https://github.com/tukijs/libjs-sys/releases) are identified by `libjs-<full upstream SHA>-<recipe hash prefix>`. All five targets must build and pass the Rust embedding smoke test before a release is published.
 
 | Target | Archive | CPU baseline |
 | --- | --- | --- |
@@ -23,7 +46,7 @@ The Linux minimum glibc version has not been independently measured. Windows ARM
 Every archive includes:
 
 - `lib/`: AK, LibGC, LibCore, LibThreading, LibTextCodec, LibUnicode, mimalloc, zmij, simdutf, and ICU static archives (`.a` or `.lib`).
-- `include/`: generated headers and available native dependency headers. Fetch the matching upstream source tree for Ladybird's own headers.
+- `include/`: generated headers, Ladybird headers and native dependency headers. Fetch matching upstream Rust sources separately.
 - `licenses/`: upstream license texts and third-party notices.
 - `manifest.json`: upstream and recipe identities, target, toolchain configuration, archive link order and SHA-256 hashes of packaged files.
 

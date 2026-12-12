@@ -1,0 +1,28 @@
+[package]
+name = "libjs-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/tukijs/libjs-sys"
+description = "Static native dependencies for Ladybird's Rust LibJS API"
+links = "libjs"
+publish = false
+
+[workspace]
+exclude = ["smoke", "third_party"]
+
+[features]
+default = []
+from-source = []
+
+[build-dependencies]
+flate2 = "1"
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }

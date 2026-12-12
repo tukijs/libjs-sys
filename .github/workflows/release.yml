@@ -80,8 +80,8 @@ jobs:
         include:
           - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { runner: macos-15, target: aarch64-apple-darwin }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-26, target: aarch64-apple-darwin }
+          - { runner: macos-26-intel, target: x86_64-apple-darwin }
           - { runner: windows-2025, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -118,6 +118,13 @@ jobs:
           sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/ld.lld-22 /usr/local/bin/ld.lld
+      - name: Verify macOS SDK
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          printf '#include <mach/vm_statistics.h>\nint tag = VM_MEMORY_APPLICATION_SPECIFIC_2;\n' | clang -x c -fsyntax-only -
       - name: Install CMake and Ninja
         run: python -m pip install cmake==3.31.6 ninja==1.13.2
       - name: Build native archives
