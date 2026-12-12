@@ -15,7 +15,7 @@ libjs-sys = { git = "https://github.com/tukijs/libjs-sys", rev = "<reviewed comm
 
 The build script defaults to a checksum-pinned release, downloads it once into the Cargo cache, verifies the archive and its manifest, and emits native link instructions. The engine's Rust crates must still be resolved separately from the exact Ladybird revision exposed by `libjs_sys::LADYBIRD_REVISION`. This crate does not supply a VM or install an event loop. Embedders must handle upstream Rust crate build requirements (including `LADYBIRD_LINKS_AK=1` where required) and their own C++ adapter, if any. Cargo build-script metadata exposes `DEP_LIBJS_INCLUDE`, `DEP_LIBJS_LIB`, and `DEP_LIBJS_REVISION` to direct dependents.
 
-The initial lock file intentionally has no release assets. Once the first immutable release is published, run `python3 scripts/pin.py <exact-tag>` and commit the updated lock file. Until then a normal build fails explicitly instead of fetching an unverified latest release. Public download access requires a public repository or an HTTPS mirror.
+The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable release and the SHA-256 checksum of every supported target. To update it, run `python3 scripts/pin.py <exact-tag>` and review the resulting lock file before committing. Normal builds never fetch an unpinned latest release. Public download access requires a public repository or an HTTPS mirror.
 
 | Variable | Behavior |
 | --- | --- |
@@ -41,7 +41,7 @@ Source builds are currently host-native only. They need the full native toolchai
 | aarch64-unknown-linux-gnu | tar.gz | Armv8.2-A, Ubuntu 24.04 build environment |
 | x86_64-pc-windows-msvc | zip | x86-64-v2, dynamic MSVC CRT |
 
-The Linux minimum glibc version has not been independently measured. Windows ARM64 and musl are not covered. Matrix targets are intended support, not a guarantee until the workflow passes.
+The Linux minimum glibc version has not been independently measured. Windows ARM64 and musl are not covered. All five targets passed native compilation, embedding smoke tests, and archive-loader validation for the initial pinned release.
 
 Every archive includes:
 
