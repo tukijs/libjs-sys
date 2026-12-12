@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, path::PathBuf};
 
 fn main() {
     let lib = PathBuf::from(env::var_os("LIBJS_PACKAGE_LIB").expect("LIBJS_PACKAGE_LIB"));
@@ -25,12 +25,8 @@ fn main() {
             for name in ["ntdll", "bcrypt", "dbghelp", "user32", "ws2_32", "iphlpapi", "psapi", "advapi32", "shell32", "ole32"] {
                 println!("cargo:rustc-link-lib=dylib={name}");
             }
-            let compiler = env::var("TUKI_LIBJS_CLANG").unwrap_or_else(|_| "clang-cl".into());
-            let output = Command::new(compiler).arg("--print-file-name=clang_rt.builtins-x86_64.lib").output().unwrap();
-            assert!(output.status.success());
-            let path = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
-            assert!(path.is_file());
-            println!("cargo:rustc-link-search=native={}", path.parent().unwrap().display());
+            // Test the compiler-rt archive that consumers actually receive.
+            assert!(lib.join("clang_rt.builtins-x86_64.lib").is_file());
             println!("cargo:rustc-link-lib=static=clang_rt.builtins-x86_64");
         }
         _ => {

@@ -52,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.revision }}
-          RECIPE: ${{ hashFiles('native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
+          RECIPE: ${{ hashFiles('Cargo.toml', 'build.rs', 'src/**', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
@@ -141,10 +141,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          asset=$(find dist -maxdepth 1 -type f | head -n 1)
+          if [[ "$TARGET" == *windows-msvc ]]; then
+            asset="dist/$TARGET.zip"
+          else
+            asset="dist/$TARGET.tar.gz"
+          fi
+          test -f "$asset"
           export LIBJS_ARCHIVE="$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$asset")"
           export LIBJS_ARCHIVE_SHA256="$(python -c 'import hashlib,sys; f=open(sys.argv[1],"rb"); print(hashlib.file_digest(f,"sha256").hexdigest())' "$asset")"
           export LIBJS_OFFLINE=1
+          # Scheduled builds can target a revision other than the consumer pin.
+          # Validate the generated package against the revision of this run.
+          python -c 'import json,os,pathlib; p=pathlib.Path("artifacts.lock.json"); p.write_text(json.dumps({"schema":1,"ladybird":os.environ["REVISION"],"release":None,"recipe":None,"targets":{}}))'
           cargo check -p libjs-sys
       - uses: actions/upload-artifact@v4
         with:
