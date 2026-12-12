@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
     paths:
+      - 'Cargo.toml'
+      - 'build.rs'
+      - 'src/**'
+      - 'artifacts.lock.json'
       - 'native/**'
       - 'scripts/**'
       - 'smoke/**'
@@ -133,6 +137,15 @@ jobs:
       - name: Package and link-test archives
         shell: bash
         run: python scripts/package.py --revision "$REVISION" --target "$TARGET" --recipe "$RECIPE"
+      - name: Validate Cargo archive loader
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset=$(find dist -maxdepth 1 -type f | head -n 1)
+          export LIBJS_ARCHIVE="$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$asset")"
+          export LIBJS_ARCHIVE_SHA256="$(python -c 'import hashlib,sys; f=open(sys.argv[1],"rb"); print(hashlib.file_digest(f,"sha256").hexdigest())' "$asset")"
+          export LIBJS_OFFLINE=1
+          cargo check -p libjs-sys
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}
