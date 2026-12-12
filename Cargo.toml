@@ -13,7 +13,8 @@ publish = false
 exclude = ["smoke", "third_party"]
 
 [features]
-default = []
+default = ["link"]
+link = []
 from-source = []
 
 [build-dependencies]

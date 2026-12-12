@@ -27,6 +27,8 @@ The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable re
 | `LIBJS_OFFLINE=1` | Disable downloads by this build script |
 | `LIBJS_PYTHON` | Python interpreter used for opt-in source builds |
 
+The default `link` feature emits the native link directives. Embedders that need to manage final archive order themselves can disable default features and use the `DEP_LIBJS_*` metadata instead.
+
 Source builds are currently host-native only. They need the full native toolchain described below. Prebuilt archives do not require the Python build scripts.
 
 ## Downloads

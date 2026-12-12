@@ -239,9 +239,11 @@ fn source(root: &Path, out: &Path, target: &str, revision: &str) -> Result<PathB
 
 fn emit(root: &Path, target: &str, revision: &str) -> Result<()> {
     println!("cargo:rustc-env=LIBJS_LADYBIRD_REVISION={revision}");
-    println!("cargo:metadata=revision={revision}");
-    println!("cargo:metadata=include={}", root.join("include").display());
-    println!("cargo:metadata=lib={}", root.join("lib").display());
+    println!("cargo::metadata=revision={revision}");
+    println!("cargo::metadata=include={}", root.join("include").display());
+    println!("cargo::metadata=lib={}", root.join("lib").display());
+    // Some embedding runtimes must emit the bridge and native libraries in one link order.
+    if env::var_os("CARGO_FEATURE_LINK").is_none() { return Ok(()); }
     println!("cargo:rustc-link-search=native={}", root.join("lib").display());
     for name in ARCHIVES { println!("cargo:rustc-link-lib=static:-bundle={name}"); }
     if target.ends_with("apple-darwin") {
