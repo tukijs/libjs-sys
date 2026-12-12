@@ -143,12 +143,13 @@ def main():
     # Use the staged archives rather than the CMake archive search paths. The support
     # library exists only to give the test VM a LibCore event loop.
     env = os.environ | {
+        "RUSTUP_TOOLCHAIN": config["rust"],
         "LIBJS_PACKAGE_LIB": str(lib.resolve()),
         "LIBJS_SMOKE_SUPPORT": str((native / "build").resolve()),
         "CARGO_TARGET_DIR": str((ROOT / "target/smoke").resolve()),
     }
     if not args.local_only:
-        subprocess.run(["cargo", "run", "--release", "--manifest-path", str(ROOT / "smoke/Cargo.toml")],
+        subprocess.run(["cargo", "+" + config["rust"], "run", "--release", "--manifest-path", str(ROOT / "smoke/Cargo.toml")],
                        cwd=ROOT, env=env, check=True)
 
     manifest = {
