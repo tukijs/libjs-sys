@@ -33,6 +33,12 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the known baseline revision. A previously published revision/recipe pair is skipped. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
 
+## Immutable releases
+
+Publication creates a draft, uploads all five archives and both metadata files, then verifies the exact remote asset names, upload states, sizes and SHA-256 digests. Only after verification does the workflow publish the draft. No assets are uploaded or edited after publication; published tags are skipped on reruns.
+
+A retry can reuse identical draft assets and upload missing files. A mismatched, incomplete or unexpected draft asset stops publication. Inspect the unpublished draft and remove it manually before rebuilding if necessary. Never delete or rewrite a published release to retry a build; a changed recipe generates a new tag.
+
 ## Building locally
 
 Install Rust (pinned by rust-toolchain.toml), Python 3.12+, CMake 3.30+, Ninja, Git, and Clang (22 on Linux and Windows). Linux also needs LLD and make. Windows requires the Visual Studio 2022 C++ workload and SDK; use an x64 developer shell. macOS needs Xcode command line tools and make.
