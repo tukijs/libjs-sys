@@ -1,0 +1,24 @@
+[build]
+# Bound top-level Cargo builds as well as bootstrap's nested Cargo invocations.
+jobs = 4
+
+[env]
+# LibJS's Rust crates expect AK's C++ archive to be linked by the final executable, which
+# the smoke test's build script supplies.
+LADYBIRD_LINKS_AK = "1"
+# Matches the deployment target of the native archives from tools/libjs/bootstrap.py.
+MACOSX_DEPLOYMENT_TARGET = "14.4"
+
+# Ladybird's C++ archives are built with Clang and link with LLD on Linux.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[target.aarch64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Match Ladybird's Windows toolchain and stack reserve. JIT remains enabled by LibJS.
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+rustflags = ["-C", "link-arg=/STACK:8388608"]

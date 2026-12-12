@@ -1,0 +1,5 @@
+# Ladybird's pinned LibJS revision builds with Rust 1.98.0. Newer releases reject it
+# because upstream treats new deprecation warnings as errors in its own CMake builds.
+[toolchain]
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]

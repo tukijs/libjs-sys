@@ -1,0 +1,168 @@
+name: Build and publish LibJS native archives
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'scripts/**'
+      - 'smoke/**'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - '.github/workflows/release.yml'
+  schedule:
+    - cron: '23 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full Ladybird commit SHA (empty tracks upstream HEAD)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libjs-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.plan.outputs.revision }}
+      recipe: ${{ steps.plan.outputs.recipe }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve exact source and release identity
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.revision }}
+          RECIPE: ${{ hashFiles('native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            revision=$(python -c 'import sys; sys.path.insert(0, "scripts"); import build; print(build.LADYBIRD_REVISION)')
+          elif [[ -n "$REQUESTED" ]]; then
+            revision="$REQUESTED"
+          else
+            revision=$(git ls-remote https://github.com/LadybirdBrowser/ladybird.git HEAD | cut -f1)
+          fi
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RECIPE" =~ ^[0-9a-f]{64}$ ]]
+          tag="libjs-${revision}-${RECIPE:0:12}"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "recipe=$RECIPE" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)" == false ]]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      REVISION: ${{ needs.plan.outputs.revision }}
+      RECIPE: ${{ needs.plan.outputs.recipe }}
+      TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Install Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install llvm --version=22.1.8 --allow-downgrade --yes --no-progress
+          "C:/Program Files/LLVM/bin" >> $env:GITHUB_PATH
+      - name: Install Linux Clang and LLD
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSfL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 22
+          sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-22 /usr/local/bin/ld.lld
+      - name: Install CMake and Ninja
+        run: python -m pip install cmake==3.31.6 ninja==1.13.2
+      - name: Build native archives
+        shell: bash
+        run: python scripts/build.py --revision "$REVISION"
+      - name: Package and link-test archives
+        shell: bash
+        run: python scripts/package.py --revision "$REVISION" --target "$TARGET" --recipe "$RECIPE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    if: needs.plan.outputs.build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REVISION: ${{ needs.plan.outputs.revision }}
+      RECIPE: ${{ needs.plan.outputs.recipe }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/release.py dist "$REVISION" "$RECIPE"
+      - name: Publish complete release
+        run: |
+          set -euo pipefail
+          status=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$status" == false ]]; then
+            echo "Release already published; refusing to overwrite assets."
+            exit 0
+          fi
+          if [[ "$status" != true ]]; then
+            gh release create "$TAG" --draft --prerelease --target "$GITHUB_SHA" \
+              --title "LibJS native archives $REVISION" \
+              --notes "Ladybird: https://github.com/LadybirdBrowser/ladybird/commit/$REVISION. Recipe SHA-256: $RECIPE. Native static dependencies only; compile the matching Rust LibJS crates separately."
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false
