@@ -8,6 +8,15 @@ This is a build and distribution repository, not a fork of Ladybird. Upstream so
 
 ## Cargo integration
 
+### Install from crates.io
+
+```toml
+[dependencies]
+libjs-sys = "0.1"
+```
+
+### Install from git
+
 ```toml
 [dependencies]
 libjs-sys = { git = "https://github.com/tukijs/libjs-sys", rev = "<reviewed commit>" }
@@ -17,15 +26,15 @@ The build script defaults to a checksum-pinned release, downloads it once into t
 
 The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable release and the SHA-256 checksum of every supported target. After successful publication, CI verifies the immutable release and commits an updated lockfile to `main` with `[skip ci]`. Unchanged pins are skipped, and retries of older releases cannot replace a newer pin. To pin a particular release manually (including a deliberate rollback), run `python3 scripts/pin.py <exact-tag>` and review the resulting lock file before committing. Normal builds never fetch an unpinned latest release. Public download access requires a public repository or an HTTPS mirror.
 
-| Variable | Behavior |
-| --- | --- |
-| `LIBJS_FROM_SOURCE=1` | Build native libraries locally (also available as Cargo feature `from-source`) |
-| `LIBJS_ARCHIVE` | Use a local archive for the target |
-| `LIBJS_ARCHIVE_SHA256` | Explicit checksum for a local archive; required if unpinned |
-| `LIBJS_CACHE_DIR` | Override the default Cargo-home archive cache |
-| `LIBJS_MIRROR` | HTTPS base URL replacing the GitHub releases/download path |
-| `LIBJS_OFFLINE=1` | Disable downloads by this build script |
-| `LIBJS_PYTHON` | Python interpreter used for opt-in source builds |
+| Variable               | Behavior                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------ |
+| `LIBJS_FROM_SOURCE=1`  | Build native libraries locally (also available as Cargo feature `from-source`) |
+| `LIBJS_ARCHIVE`        | Use a local archive for the target                                             |
+| `LIBJS_ARCHIVE_SHA256` | Explicit checksum for a local archive; required if unpinned                    |
+| `LIBJS_CACHE_DIR`      | Override the default Cargo-home archive cache                                  |
+| `LIBJS_MIRROR`         | HTTPS base URL replacing the GitHub releases/download path                     |
+| `LIBJS_OFFLINE=1`      | Disable downloads by this build script                                         |
+| `LIBJS_PYTHON`         | Python interpreter used for opt-in source builds                               |
 
 The default `link` feature emits the native link directives. Embedders that need to manage final archive order themselves can disable default features and use the `DEP_LIBJS_*` metadata instead.
 
@@ -35,13 +44,13 @@ Source builds are currently host-native only. They need the full native toolchai
 
 [Releases](https://github.com/tukijs/libjs-sys/releases) are identified by `libjs-<full upstream SHA>-<recipe hash prefix>`. All five targets must build and pass the Rust embedding smoke test before a release is published.
 
-| Target | Archive | CPU baseline |
-| --- | --- | --- |
-| aarch64-apple-darwin | tar.gz | Apple M1, macOS 14.4+ |
-| x86_64-apple-darwin | tar.gz | x86-64-v2, macOS 14.4+ |
-| x86_64-unknown-linux-gnu | tar.gz | x86-64-v2, Ubuntu 24.04 build environment |
-| aarch64-unknown-linux-gnu | tar.gz | Armv8.2-A, Ubuntu 24.04 build environment |
-| x86_64-pc-windows-msvc | zip | x86-64-v2, dynamic MSVC CRT |
+| Target                    | Archive | CPU baseline                              |
+| ------------------------- | ------- | ----------------------------------------- |
+| aarch64-apple-darwin      | tar.gz  | Apple M1, macOS 14.4+                     |
+| x86_64-apple-darwin       | tar.gz  | x86-64-v2, macOS 14.4+                    |
+| x86_64-unknown-linux-gnu  | tar.gz  | x86-64-v2, Ubuntu 24.04 build environment |
+| aarch64-unknown-linux-gnu | tar.gz  | Armv8.2-A, Ubuntu 24.04 build environment |
+| x86_64-pc-windows-msvc    | zip     | x86-64-v2, dynamic MSVC CRT               |
 
 The Linux minimum glibc version has not been independently measured. Windows ARM64 and musl are not covered. All five targets passed native compilation, embedding smoke tests, and archive-loader validation for the initial pinned release.
 
