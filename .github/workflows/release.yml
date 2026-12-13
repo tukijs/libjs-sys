@@ -1,23 +1,6 @@
 name: Build and publish LibJS native archives
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'build.rs'
-      - 'src/**'
-      - 'artifacts.lock.json'
-      - 'native/**'
-      - 'scripts/**'
-      - 'smoke/**'
-      - '.cargo/**'
-      - 'rust-toolchain.toml'
-      - 'LICENSE'
-      - 'THIRD_PARTY_NOTICES.md'
-      - '.github/workflows/release.yml'
-  schedule:
-    - cron: '23 2 * * 1'
   workflow_dispatch:
     inputs:
       revision:
@@ -34,7 +17,7 @@ concurrency:
 
 jobs:
   plan:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     env:
       # Test imports must not create bytecode files included by hashFiles('scripts/**').
@@ -58,9 +41,7 @@ jobs:
           RECIPE_INPUTS: ${{ hashFiles('build.rs', 'src/**', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            revision=$(python3 -c 'import json; print(json.load(open("artifacts.lock.json"))["ladybird"])')
-          elif [[ -n "$REQUESTED" ]]; then
+          if [[ -n "$REQUESTED" ]]; then
             revision="$REQUESTED"
           else
             revision=$(git ls-remote https://github.com/LadybirdBrowser/ladybird.git HEAD | cut -f1)
@@ -226,7 +207,7 @@ jobs:
           export LIBJS_ARCHIVE="$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$asset")"
           export LIBJS_ARCHIVE_SHA256="$(python -c 'import hashlib,sys; f=open(sys.argv[1],"rb"); print(hashlib.file_digest(f,"sha256").hexdigest())' "$asset")"
           export LIBJS_OFFLINE=1
-          # Scheduled builds can target a revision other than the consumer pin.
+          # Dispatched builds can target a revision other than the consumer pin.
           # Validate the generated package against the revision of this run.
           python -c 'import json,os,pathlib; p=pathlib.Path("artifacts.lock.json"); p.write_text(json.dumps({"schema":1,"ladybird":os.environ["REVISION"],"release":None,"recipe":None,"targets":{}}))'
           cargo check -p libjs-sys

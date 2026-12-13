@@ -67,7 +67,7 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 ## Updating upstream
 
-The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the currently pinned Ladybird revision. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
+The release workflow (`release.yml`) runs only via `workflow_dispatch` on `main`. Pushes never trigger a build or publication. The separate weekly scheduler (`schedule-release.yml`) dispatches the release workflow against Ladybird HEAD every Monday at 02:23 UTC. You can also dispatch it manually from GitHub Actions or with `gh workflow run release.yml --ref main`. Pass `-f revision=<full-sha>` to build an exact upstream commit; an empty revision tracks upstream HEAD. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
 
 ## crates.io publishing
 
