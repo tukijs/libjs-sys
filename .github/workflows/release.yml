@@ -36,6 +36,9 @@ jobs:
   plan:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    env:
+      # Test imports must not create bytecode files included by hashFiles('scripts/**').
+      PYTHONDONTWRITEBYTECODE: '1'
     outputs:
       revision: ${{ steps.plan.outputs.revision }}
       recipe: ${{ steps.plan.outputs.recipe }}
