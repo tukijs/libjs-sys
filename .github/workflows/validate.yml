@@ -1,0 +1,54 @@
+name: Validate libjs-sys
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libjs-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.98.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test build, cache, pin and publication scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: libjs-validation-cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            libjs-validation-cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Cache pinned native archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libjs-validation-cache
+          key: libjs-validation-archives-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('artifacts.lock.json') }}
+      - name: Verify Cargo package and default build
+        env:
+          LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
+        run: cargo package --registry crates-io
+      - name: Check without automatic native linking
+        env:
+          LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
+        run: cargo check --no-default-features
