@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            revision=$(python -c 'import sys; sys.path.insert(0, "scripts"); import build; print(build.LADYBIRD_REVISION)')
+            revision=$(python3 -c 'import json; print(json.load(open("artifacts.lock.json"))["ladybird"])')
           elif [[ -n "$REQUESTED" ]]; then
             revision="$REQUESTED"
           else
@@ -190,3 +190,37 @@ jobs:
       - run: python3 scripts/release.py dist "$REVISION" "$RECIPE"
       - name: Publish complete release
         run: python3 scripts/publish.py publish "$TAG" "$REVISION" "$RECIPE" "$GITHUB_SHA" dist
+
+  pin:
+    needs: [plan, publish]
+    # A rerun can recover a failed pin even when the immutable release already
+    # exists and the build and publication jobs are consequently skipped.
+    if: |
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.build == 'false' || needs.publish.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      RECIPE: ${{ needs.plan.outputs.recipe }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Verify release and update the pin
+        run: python3 scripts/pin.py "$TAG" --recipe "$RECIPE" --only-newer
+      - name: Commit updated lockfile
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- artifacts.lock.json; then
+            echo "Lockfile is already current; nothing to commit"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- artifacts.lock.json
+          git commit -m "chore: pin $TAG [skip ci]"
+          git push origin HEAD:refs/heads/main

@@ -15,7 +15,7 @@ libjs-sys = { git = "https://github.com/tukijs/libjs-sys", rev = "<reviewed comm
 
 The build script defaults to a checksum-pinned release, downloads it once into the Cargo cache, verifies the archive and its manifest, and emits native link instructions. The engine's Rust crates must still be resolved separately from the exact Ladybird revision exposed by `libjs_sys::LADYBIRD_REVISION`. This crate does not supply a VM or install an event loop. Embedders must handle upstream Rust crate build requirements (including `LADYBIRD_LINKS_AK=1` where required) and their own C++ adapter, if any. Cargo build-script metadata exposes `DEP_LIBJS_INCLUDE`, `DEP_LIBJS_LIB`, and `DEP_LIBJS_REVISION` to direct dependents.
 
-The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable release and the SHA-256 checksum of every supported target. To update it, run `python3 scripts/pin.py <exact-tag>` and review the resulting lock file before committing. Normal builds never fetch an unpinned latest release. Public download access requires a public repository or an HTTPS mirror.
+The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable release and the SHA-256 checksum of every supported target. After successful publication, CI verifies the immutable release and commits an updated lockfile to `main` with `[skip ci]`. Unchanged pins are skipped, and retries of older releases cannot replace a newer pin. To pin a particular release manually (including a deliberate rollback), run `python3 scripts/pin.py <exact-tag>` and review the resulting lock file before committing. Normal builds never fetch an unpinned latest release. Public download access requires a public repository or an HTTPS mirror.
 
 | Variable | Behavior |
 | --- | --- |
@@ -56,7 +56,7 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 ## Updating upstream
 
-The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the known baseline revision. A previously published revision/recipe pair is skipped. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
+The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the currently pinned Ladybird revision. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
 
 ## Immutable releases
 
@@ -69,7 +69,7 @@ A retry can reuse identical draft assets and upload missing files. A mismatched,
 Install Rust (pinned by rust-toolchain.toml), Python 3.12+, CMake 3.30+, Ninja, Git, and Clang (22 on Linux and Windows). Linux also needs LLD and make. Windows requires the Visual Studio 2022 C++ workload and SDK; use an x64 developer shell. macOS needs Xcode command line tools and make.
 
 ```sh
-python3 scripts/build.py --revision 6a723286c2e4fe07ae6b2029812530e47e8799e7
+python3 scripts/build.py --revision "$(python3 -c 'import json; print(json.load(open("artifacts.lock.json"))["ladybird"])')"
 ```
 
 Build output goes to `target/libjs-native/<target>` (or `$TUKI_LIBJS_NATIVE_DIR/<target>`). Use `scripts/package.py --help` to package and run the smoke test. The release workflow supplies the full recipe identity. The default pins originate in [Tuki's native build recipe](https://github.com/tukijs/tuki/tree/main/tools/libjs).
