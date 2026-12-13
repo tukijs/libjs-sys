@@ -69,6 +69,14 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the currently pinned Ladybird revision. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
 
+## crates.io publishing
+
+The same release workflow publishes `libjs-sys` to crates.io after the complete native release has been verified and pinned. A new pin increments the crate patch version and commits it together with `artifacts.lock.json` using `[skip ci]`. The version number is excluded from the native recipe identity so publication does not cause another native rebuild.
+
+Retries reuse the pinned commit and version. If the version is already published, the workflow verifies that the published crate has the same native pin and skips the upload. Older runs cannot replace a newer pin or publish a changed native recipe.
+
+Configure the [crate's trusted publisher](https://crates.io/crates/libjs-sys/settings) for GitHub Actions with owner `tukijs`, repository `libjs-sys`, workflow filename `release.yml`, and environment `crates-io`. Restrict the GitHub environment to the `main` branch. No long-lived crates.io API token is required.
+
 ## Build caching
 
 CI caches checksum-verified downloads, sparse Ladybird and LLVM source checkouts, Cargo downloads, and pip packages. The installed ICU libraries are cached separately from the native build so weekly upstream revision changes can reuse ICU when its configuration is unchanged.
