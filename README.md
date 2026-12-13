@@ -6,7 +6,9 @@ Prebuilt static native libraries for embedding [Ladybird's LibJS](https://github
 
 This is a build and distribution repository, not a fork of Ladybird. Upstream source is checked out at an exact commit and is not modified. The archives contain the native C++ dependencies of LibJS's Rust API. The Rust engine itself is compiled by the consumer with Cargo from the same upstream revision. There is no Tuki event-loop adapter or precompiled Rust ABI in these releases.
 
-## Cargo integration
+## Installation
+
+You can install `libjs-sys` from crates.io or directly from this repository.
 
 ### Install from crates.io
 
