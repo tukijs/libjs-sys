@@ -80,6 +80,10 @@ python3 scripts/build.py --revision "$(python3 -c 'import json; print(json.load(
 
 Build output goes to `target/libjs-native/<target>` (or `$TUKI_LIBJS_NATIVE_DIR/<target>`). Use `scripts/package.py --help` to package and run the smoke test. The release workflow supplies the full recipe identity. The default pins originate in [Tuki's native build recipe](https://github.com/tukijs/tuki/tree/main/tools/libjs).
 
+## Support
+
+You can support the maintenance of this repository and its build infrastructure through [Patreon](https://www.patreon.com/twlite) or [Buy Me Momo](https://buymemomo.com/twilight). These contributions support the Tuki project, not upstream Ladybird.
+
 ## License
 
 The build scripts and integration code are [MIT](LICENSE). Ladybird is BSD-2-Clause; the binary archives include libraries and data under their respective licenses. See [third-party notices](THIRD_PARTY_NOTICES.md) and each archive's license directory.
