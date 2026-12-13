@@ -43,7 +43,7 @@ LADYBIRD_PATHS = [
 ]
 
 # Bump when the native build's inputs change in a way the recorded configuration misses.
-NATIVE_BUILD_VERSION = 3
+NATIVE_BUILD_VERSION = 4
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 THIRD_PARTY = REPOSITORY / "third_party"
@@ -182,15 +182,15 @@ def build_icu(root, target, tools, jobs):
     prefix = root / "icu"
 
     stamp = prefix / "configuration.json"
-    config = configuration(target, tools)
-    # Changes to the compiler, SDK or ICU recipe must rebuild ICU too.
-    key = {name: value for name, value in config.items() if name not in {"sources", "ladybird", "rust"}}
+    key = icu_configuration(configuration(target, tools))
+    # Packaging always needs the verified source archive for ICU's license,
+    # even when its installed libraries were restored from a separate cache.
+    archive = REPOSITORY / "target/libjs-downloads" / f"icu4c-{ICU_VERSION}-sources.tgz"
+    download(ICU_URL, archive, ICU_SHA256)
     components = ["icuuc.lib", "icui18n.lib", "icudata.lib"] if target.endswith("windows-msvc") else ["libicuuc.a", "libicui18n.a", "libicudata.a"]
     if stamp.exists() and json.loads(stamp.read_text()) == key and all((prefix / "lib" / name).exists() for name in components):
         return prefix
 
-    archive = REPOSITORY / "target/libjs-downloads" / f"icu4c-{ICU_VERSION}-sources.tgz"
-    download(ICU_URL, archive, ICU_SHA256)
     windows = target.endswith("windows-msvc")
     source = root / (f"icu-source-{ICU_VERSION}" if windows else "icu-source")
     build = root / (f"icu-build-{ICU_VERSION}" if windows else "icu-build")
@@ -316,6 +316,12 @@ def rust_toolchain():
     raise SystemExit("rust-toolchain.toml has no channel")
 
 
+def icu_configuration(config):
+    # The installed ICU libraries do not depend on Ladybird or the Rust toolchain.
+    return {name: value for name, value in config.items()
+            if name not in {"sources", "ladybird", "rust", "native_recipe"}}
+
+
 def configuration(target, tools):
     sources = sorted(
         [path.relative_to(REPOSITORY).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()]
@@ -329,8 +335,17 @@ def configuration(target, tools):
         "ladybird": LADYBIRD_REVISION,
         "llvm": LLVM_REVISION,
         "icu": ICU_VERSION,
+        "icu_sha256": ICU_SHA256,
+        "icu_recipe": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "native_recipe": hashlib.sha256(Path(__file__).with_name("run_build.py").read_bytes()).hexdigest(),
         "rust": rust_toolchain(),
         "compiler": output([tools["CXX"], "--version"]).splitlines()[0],
+        "compiler_path": str(Path(shutil.which(tools["CXX"]) or tools["CXX"]).resolve()),
+        "macos_sdk": (
+            [output(["xcrun", "--sdk", "macosx", "--show-sdk-version"]),
+             output(["xcrun", "--sdk", "macosx", "--show-sdk-path"])]
+            if target.endswith("apple-darwin") else None
+        ),
         "cmake": output(["cmake", "--version"]).splitlines()[0],
         "flags": tools["CXXFLAGS"],
         "windows_sdk": os.environ.get("WindowsSDKVersion") if target.endswith("windows-msvc") else None,
@@ -387,8 +402,14 @@ def main():
         if path.is_file()
     }
 
+    # Restore/check ICU independently before accepting a native cache hit.
+    # Cache entries can be evicted separately.
+    root.mkdir(parents=True, exist_ok=True)
+    icu = build_icu(root, target, tools, args.jobs)
+
     if (
-        stamp.exists()
+        (root / "build").is_dir()
+        and stamp.exists()
         and json.loads(stamp.read_text()) == expected
         and inputs.exists()
         and json.loads(inputs.read_text()) == source_contents
@@ -397,8 +418,6 @@ def main():
         return
 
     stamp.unlink(missing_ok=True)
-    root.mkdir(parents=True, exist_ok=True)
-    icu = build_icu(root, target, tools, args.jobs)
     build_native(root, target, tools, icu, args.jobs)
     inputs.write_text(json.dumps(source_contents, indent=2) + "\n")
     stamp.write_text(json.dumps(expected, indent=2) + "\n")

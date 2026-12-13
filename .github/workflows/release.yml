@@ -102,6 +102,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/requirements-ci.txt
       - name: Install pinned minimal Rust toolchain
         shell: bash
         run: |
@@ -136,10 +138,74 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           printf '#include <mach/vm_statistics.h>\nint tag = VM_MEMORY_APPLICATION_SPECIFIC_2;\n' | clang -x c -fsyntax-only -
       - name: Install CMake and Ninja
-        run: python -m pip install cmake==3.31.6 ninja==1.13.2
+        run: python -m pip install -r scripts/requirements-ci.txt
+      - name: Compute native cache identities
+        id: cache-keys
+        shell: bash
+        env:
+          RUNNER_FAMILY: ${{ matrix.runner }}
+          NATIVE_INPUTS: ${{ hashFiles('scripts/build.py', 'scripts/run_build.py', 'scripts/requirements-ci.txt', 'native/**', '.cargo/**', 'rust-toolchain.toml') }}
+          SMOKE_INPUTS: ${{ hashFiles('smoke/**', 'scripts/package.py') }}
+        run: python scripts/cache_keys.py
+      - name: Cache verified source downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/libjs-downloads
+            third_party/dirent
+          key: libjs-downloads-v1-${{ matrix.target }}-${{ steps.cache-keys.outputs.downloads }}
+      - name: Cache Ladybird source checkout
+        uses: actions/cache@v4
+        with:
+          path: third_party/ladybird
+          key: libjs-ladybird-v1-${{ matrix.target }}-${{ hashFiles('scripts/build.py') }}-${{ env.REVISION }}
+          restore-keys: |
+            libjs-ladybird-v1-${{ matrix.target }}-${{ hashFiles('scripts/build.py') }}-
+      - name: Cache LLVM source checkout
+        uses: actions/cache@v4
+        with:
+          # Do not cache llvm-include: its symlink or junction is recreated.
+          path: third_party/llvm
+          key: libjs-llvm-v1-${{ matrix.target }}-${{ hashFiles('scripts/build.py') }}-${{ steps.cache-keys.outputs.llvm }}
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: libjs-cargo-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'smoke/Cargo.toml') }}-${{ env.REVISION }}
+          restore-keys: |
+            libjs-cargo-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'smoke/Cargo.toml') }}-
+            libjs-cargo-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Cache installed ICU libraries
+        uses: actions/cache@v4
+        with:
+          path: target/libjs-native/${{ matrix.target }}/icu
+          key: libjs-icu-v1-${{ matrix.target }}-${{ steps.cache-keys.outputs.icu }}
+      - name: Cache exact native build
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/libjs-native/${{ matrix.target }}/build
+            target/libjs-native/${{ matrix.target }}/configuration.json
+            target/libjs-native/${{ matrix.target }}/inputs.json
+          key: libjs-native-v1-${{ matrix.target }}-${{ steps.cache-keys.outputs.native }}
+      - name: Cache exact smoke-test dependencies
+        id: smoke-cache
+        uses: actions/cache@v4
+        with:
+          path: target/smoke
+          key: libjs-smoke-v1-${{ matrix.target }}-${{ steps.cache-keys.outputs.smoke }}
       - name: Build native archives
         shell: bash
         run: python scripts/build.py --revision "$REVISION"
+      - name: Force smoke-test executable to relink
+        if: steps.smoke-cache.outputs.cache-hit == 'true'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/smoke
+        run: cargo clean --release --manifest-path smoke/Cargo.toml -p libjs-build-smoke
       - name: Package and link-test archives
         shell: bash
         run: python scripts/package.py --revision "$REVISION" --target "$TARGET" --recipe "$RECIPE"

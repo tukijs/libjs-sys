@@ -58,6 +58,12 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 The workflow runs weekly against Ladybird HEAD, and can also be manually dispatched with a full upstream SHA. Pushes to build recipes use the currently pinned Ladybird revision. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
 
+## Build caching
+
+CI caches checksum-verified downloads, sparse Ladybird and LLVM source checkouts, Cargo downloads, and pip packages. The installed ICU libraries are cached separately from the native build so weekly upstream revision changes can reuse ICU when its configuration is unchanged.
+
+Compiled native and smoke-test outputs use exact, target-specific keys derived from the toolchain, workspace path and build inputs. They never fall back to an older Ladybird revision. Restored ICU installations still require the checksum-verified ICU source archive for license packaging. The smoke executable is relinked on cache hits, and packaging, smoke tests and Cargo archive-loader validation still run before publication. GitHub may evict caches; every build also works without a cache.
+
 ## Immutable releases
 
 Publication creates a draft, uploads all five archives and both metadata files, then verifies the exact remote asset names, upload states, sizes and SHA-256 digests. Only after verification does the workflow publish the draft. No assets are uploaded or edited after publication; published tags are skipped on reruns.
