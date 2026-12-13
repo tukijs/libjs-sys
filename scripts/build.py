@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -61,6 +62,27 @@ def output(command, **options):
     ).stdout.strip()
 
 
+def git_network(directory, *args):
+    """Retry interrupted fetches, including lazy blob downloads during checkout."""
+    for attempt in range(3):
+        command = ["git", "-C", directory]
+        if attempt:
+            # A fresh connection using HTTP/1.1 can recover from HTTP/2
+            # transport failures. Keep TLS certificate verification enabled.
+            command += ["-c", "http.version=HTTP/1.1"]
+        command += args
+        try:
+            run(command, timeout=900)
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if attempt == 2:
+                raise
+            delay = 5 * (2 ** attempt)
+            print(f"Git {args[0]} failed: {error}; retrying in {delay}s "
+                  f"({attempt + 2}/3)", flush=True)
+            time.sleep(delay)
+
+
 def checkout(directory, remote, revision, paths):
     """Sparse, shallow checkout of one commit. An existing checkout is verified, not replaced."""
 
@@ -73,17 +95,21 @@ def checkout(directory, remote, revision, paths):
 
         if head == revision:
             return
-
-        run(["git", "-C", directory, "fetch", "--depth=1", "--filter=blob:none", "origin", revision])
-        run(["git", "-C", directory, "sparse-checkout", "set", *paths])
-        run(["git", "-C", directory, "checkout", "--detach", "FETCH_HEAD"])
     else:
         directory.mkdir(parents=True, exist_ok=True)
         run(["git", "init", "--quiet", directory])
         run(["git", "-C", directory, "remote", "add", "origin", remote])
-        run(["git", "-C", directory, "sparse-checkout", "set", *paths])
-        run(["git", "-C", directory, "fetch", "--depth=1", "--filter=blob:none", "origin", revision])
-        run(["git", "-C", directory, "checkout", "--detach", "FETCH_HEAD"])
+
+    # An init + filtered fetch must be configured as a partial clone so Git
+    # can fetch the required blobs on demand instead of retrieving the whole tree.
+    run(["git", "-C", directory, "config", "--local", "remote.origin.promisor", "true"])
+    run(["git", "-C", directory, "config", "--local", "remote.origin.partialclonefilter", "blob:none"])
+    if os.name == "nt":
+        run(["git", "-C", directory, "config", "--local", "core.longpaths", "true"])
+
+    git_network(directory, "sparse-checkout", "set", *paths)
+    git_network(directory, "fetch", "--depth=1", "--filter=blob:none", "origin", revision)
+    git_network(directory, "checkout", "--detach", "FETCH_HEAD")
 
     head = output(["git", "-C", directory, "rev-parse", "HEAD"])
 
