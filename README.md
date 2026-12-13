@@ -75,7 +75,7 @@ Pushes run `validate.yml` only. This workflow runs Python regression tests, veri
 
 ## crates.io publishing
 
-The same release workflow publishes `libjs-sys` to crates.io after the complete native release has been verified and pinned. A new pin increments the crate patch version and commits it together with `artifacts.lock.json` using `[skip ci]`. The version number is excluded from the native recipe identity so publication does not cause another native rebuild.
+The same release workflow publishes `libjs-sys` to crates.io after the complete native release has been verified and pinned. A new pin increments the crate patch version, synchronizes `Cargo.lock` using Cargo, and commits `Cargo.toml`, `Cargo.lock`, and `artifacts.lock.json` together using `[skip ci]`. Both validation and crate publication use `--locked` to reject stale dependency locks. The version number is excluded from the native recipe identity so publication does not cause another native rebuild.
 
 Retries reuse the pinned commit and version. If the version is already published, the workflow verifies that the published crate has the same native pin and skips the upload. Older runs cannot replace a newer pin or publish a changed native recipe.
 

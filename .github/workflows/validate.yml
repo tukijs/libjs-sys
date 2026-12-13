@@ -47,8 +47,8 @@ jobs:
       - name: Verify Cargo package and default build
         env:
           LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
-        run: cargo package --registry crates-io
+        run: cargo package --locked --registry crates-io
       - name: Check without automatic native linking
         env:
           LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
-        run: cargo check --no-default-features
+        run: cargo check --locked --no-default-features
