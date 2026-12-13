@@ -1,28 +1,28 @@
 {
   "schema": 1,
-  "ladybird": "8c7fb324c2be522e11846534f0dda9c54d600459",
-  "release": "libjs-8c7fb324c2be522e11846534f0dda9c54d600459-73a14fa6427c",
-  "recipe": "73a14fa6427c903b984dca7234261c2dd95a326ea2d965b1f99c282b466e534e",
+  "ladybird": "ece61a334b584b8ca866c0ecf6ea20200d6d2023",
+  "release": "libjs-ece61a334b584b8ca866c0ecf6ea20200d6d2023-034287e4f6ff",
+  "recipe": "034287e4f6ffc20ad8cc8c3777565b55cb96f0d855f58e4b59062336fb7a987a",
   "targets": {
     "aarch64-apple-darwin": {
       "filename": "aarch64-apple-darwin.tar.gz",
-      "sha256": "0d6fde1e5eb41bcf641b76cb37bf9c62648882218be088e97e911d1da09f5062"
+      "sha256": "73c04c7b4ed50e619fef91cf9d5f521f2b981216cd7ffc9793689da0026cf6a6"
     },
     "aarch64-unknown-linux-gnu": {
       "filename": "aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "22cc58cb98f197767bfd5ad24f20ff5dcae13bbbe5b0a3e38656e141f28936e1"
+      "sha256": "8680566a775a3b8182a9623e0b77f6db84a149c669322148801488fb50e58cab"
     },
     "x86_64-apple-darwin": {
       "filename": "x86_64-apple-darwin.tar.gz",
-      "sha256": "b9cc215aadb9b47f153cc9a4d14ba8035c510ad5c71a793c3ed7efc1891afb0d"
+      "sha256": "bcc91a520af43222c43380afef4e4425b574c31ce07f5499ce9899cc7113d6df"
     },
     "x86_64-pc-windows-msvc": {
       "filename": "x86_64-pc-windows-msvc.zip",
-      "sha256": "97efbce7ea19d293a9de339cecbe49363ca571d3f3f78d7045dace3531673053"
+      "sha256": "80c3e6c8fd01808075a142fde8561d48ff077865639e57f3a978141bfbf68a2a"
     },
     "x86_64-unknown-linux-gnu": {
       "filename": "x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "6abbcefd231ba11ef28517c1e37c611ceb0f01fa386af2b8d124b2e7b2bb7184"
+      "sha256": "3da5dad23a1b5bfcb5b72b128a65123248c607352e1811bddb5dccffaa3171f5"
     }
   }
 }
