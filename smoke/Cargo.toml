@@ -7,11 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ak = { path = "../third_party/ladybird/AK/Rust" }
-libjs_rust = { path = "../third_party/ladybird/Libraries/LibJS/Rust" }
-libgc_rust = { path = "../third_party/ladybird/Libraries/LibGC/Rust" }
-libtextcodec_rust = { path = "../third_party/ladybird/Libraries/LibTextCodec/Rust" }
-libunicode_rust = { path = "../third_party/ladybird/Libraries/LibUnicode/Rust", features = ["idna"] }
+libjs-sys = { path = ".." }
 
 [profile.release.package.flapc]
 opt-level = 3

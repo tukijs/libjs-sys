@@ -21,6 +21,13 @@ class CacheKeysTests(unittest.TestCase):
              native="native", smoke="smoke"):
         return cache_keys.keys(config, workspace, runner, native, smoke)
 
+    def test_engine_snapshot_does_not_invalidate_icu(self):
+        previous = self.config() | {"engine": "old"}
+        updated = self.config() | {"engine": "new"}
+
+        self.assertEqual(self.keys(previous)["icu"], self.keys(updated)["icu"])
+        self.assertNotEqual(self.keys(previous)["native"], self.keys(updated)["native"])
+
     def test_upstream_revision_does_not_invalidate_icu(self):
         config = self.config()
         first = self.keys(config)

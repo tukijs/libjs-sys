@@ -2,5 +2,6 @@
 /third_party/
 /dist/
 /smoke/target/
-/smoke/Cargo.lock
 __pycache__/
+
+/vendor/ladybird/Cargo.lock

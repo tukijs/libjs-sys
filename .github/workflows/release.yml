@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: Full Ladybird commit SHA (empty tracks upstream HEAD)
+        description: Full Ladybird commit SHA (empty uses the recorded engine revision)
         type: string
         required: false
 
@@ -38,13 +38,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.revision }}
-          RECIPE_INPUTS: ${{ hashFiles('build.rs', 'src/**', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
+          RECIPE_INPUTS: ${{ hashFiles('build.rs', 'src/**', 'vendor/**', 'engine.lock.json', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
         run: |
           set -euo pipefail
           if [[ -n "$REQUESTED" ]]; then
             revision="$REQUESTED"
           else
-            revision=$(git ls-remote https://github.com/LadybirdBrowser/ladybird.git HEAD | cut -f1)
+            revision=$(python3 -c 'import json; print(json.load(open("engine.lock.json"))["ladybird"])')
+          fi
+          engine_revision=$(python3 -c 'import json; print(json.load(open("engine.lock.json"))["ladybird"])')
+          if [[ "$revision" != "$engine_revision" ]]; then
+            echo "Import and review the matching engine sources before releasing"
+            exit 1
           fi
           RECIPE=$(python3 scripts/crate_release.py recipe "$RECIPE_INPUTS")
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
@@ -129,7 +134,7 @@ jobs:
         shell: bash
         env:
           RUNNER_FAMILY: ${{ matrix.runner }}
-          NATIVE_INPUTS: ${{ hashFiles('scripts/build.py', 'scripts/run_build.py', 'scripts/requirements-ci.txt', 'native/**', '.cargo/**', 'rust-toolchain.toml') }}
+          NATIVE_INPUTS: ${{ hashFiles('scripts/build.py', 'scripts/run_build.py', 'scripts/requirements-ci.txt', 'native/**', 'engine.lock.json', '.cargo/**', 'rust-toolchain.toml') }}
           SMOKE_INPUTS: ${{ hashFiles('smoke/**', 'scripts/package.py') }}
         run: python scripts/cache_keys.py
       - name: Cache verified source downloads
@@ -180,7 +185,9 @@ jobs:
         id: smoke-cache
         uses: actions/cache@v4
         with:
-          path: target/smoke
+          path: |
+            target/smoke
+            target/jit-tests
           key: libjs-smoke-v1-${{ matrix.target }}-${{ steps.cache-keys.outputs.smoke }}
       - name: Build native archives
         shell: bash
@@ -194,6 +201,19 @@ jobs:
       - name: Package and link-test archives
         shell: bash
         run: python scripts/package.py --revision "$REVISION" --target "$TARGET" --recipe "$RECIPE"
+      - name: Typed native call code generation
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            # These unit tests have no host adapter to define AK's optional weak hook.
+            system_libraries="-l dylib=c++ -l dylib=iconv -C link-arg=-Wl,-U,_ak_assertion_handler"
+          else
+            system_libraries="-l dylib=stdc++"
+          fi
+          export RUSTFLAGS="-L native=$PWD/target/package/$TARGET/lib -l static=lagom-ak -l static=mimalloc -l static=zmij -l static=simdutf $system_libraries"
+          cargo test --manifest-path vendor/ladybird/Cargo.toml \
+            -p libjs_jit --lib fast_native_calls --target-dir "$PWD/target/jit-tests"
       - name: Validate Cargo archive loader
         shell: bash
         run: |
@@ -207,10 +227,7 @@ jobs:
           export LIBJS_ARCHIVE="$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$asset")"
           export LIBJS_ARCHIVE_SHA256="$(python -c 'import hashlib,sys; f=open(sys.argv[1],"rb"); print(hashlib.file_digest(f,"sha256").hexdigest())' "$asset")"
           export LIBJS_OFFLINE=1
-          # Dispatched builds can target a revision other than the consumer pin.
-          # Validate the generated package against the revision of this run.
-          python -c 'import json,os,pathlib; p=pathlib.Path("artifacts.lock.json"); p.write_text(json.dumps({"schema":1,"ladybird":os.environ["REVISION"],"release":None,"recipe":None,"targets":{}}))'
-          cargo check --locked -p libjs-sys
+          cargo run --locked --release --manifest-path smoke/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}
@@ -268,7 +285,7 @@ jobs:
       - name: Verify release, update pin and bump crate version
         id: pin
         env:
-          RECIPE_INPUTS: ${{ hashFiles('build.rs', 'src/**', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
+          RECIPE_INPUTS: ${{ hashFiles('build.rs', 'src/**', 'vendor/**', 'engine.lock.json', 'native/**', 'scripts/**', 'smoke/**', '.cargo/**', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/release.yml') }}
         run: |
           set -euo pipefail
           # Do not publish a newer, untested source tree from a historical run.
@@ -284,7 +301,6 @@ jobs:
           fi
           if ! git diff --quiet -- artifacts.lock.json; then
             python3 scripts/crate_release.py bump
-            # Resolve the workspace package version into Cargo.lock before committing.
             cargo metadata --format-version 1 > /dev/null
             cargo metadata --locked --format-version 1 > /dev/null
             git config user.name 'github-actions[bot]'
@@ -293,36 +309,6 @@ jobs:
             git commit -m "chore: pin $TAG and bump crate version [skip ci]"
             git push origin HEAD:refs/heads/main
           fi
-          # Also reject stale Cargo.lock on retries before exposing a publish commit.
           cargo metadata --locked --format-version 1 > /dev/null
           # On retries, reuse the exact already-pinned commit and version.
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-  publish_crate:
-    needs: pin
-    if: needs.pin.outputs.commit != ''
-    runs-on: ubuntu-24.04
-    environment: crates-io
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.pin.outputs.commit }}
-          persist-credentials: false
-      - name: Check whether this crate version is already published
-        id: registry
-        run: python3 scripts/crate_release.py registry
-      - name: Install pinned Rust toolchain
-        if: steps.registry.outputs.publish == 'true'
-        run: rustup toolchain install 1.98.0 --profile minimal
-      - name: Authenticate with crates.io
-        if: steps.registry.outputs.publish == 'true'
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish libjs-sys
-        if: steps.registry.outputs.publish == 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked --registry crates-io

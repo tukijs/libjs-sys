@@ -14,7 +14,7 @@ concurrency:
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 180
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       CARGO_INCREMENTAL: '0'
@@ -29,7 +29,9 @@ jobs:
       - name: Test build, cache, pin and publication scripts
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
       - name: Cache Cargo downloads
         uses: actions/cache@v4
         with:
@@ -39,16 +41,8 @@ jobs:
           key: libjs-validation-cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             libjs-validation-cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
-      - name: Cache pinned native archives
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/libjs-validation-cache
-          key: libjs-validation-archives-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('artifacts.lock.json') }}
-      - name: Verify Cargo package and default build
-        env:
-          LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
-        run: cargo package --locked --registry crates-io
+      - uses: ./.github/actions/setup
+      - name: Verify default archive consumer
+        run: cargo run --locked --release --manifest-path smoke/Cargo.toml
       - name: Check without automatic native linking
-        env:
-          LIBJS_CACHE_DIR: ${{ runner.temp }}/libjs-validation-cache
         run: cargo check --locked --no-default-features

@@ -1,0 +1,1197 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Speculative `GetById` and `PutById`, from what the interpreter's property
+//! lookup caches have seen, in their guard and action form (see `caches`).
+//!
+//! A monomorphic or polymorphic cache whose entries all describe a property
+//! of the object or of a prototype (for gets) or an existing writable own data
+//! property (for puts) becomes an object check, a shape check and a direct
+//! load or store of the property's slot. When the shapes keep the property at
+//! different places, a shape switch dispatches to one load or store per shape.
+//! Properties that held an accessor when the snapshot was taken are left to
+//! inlined accessor calls or to the instruction's handling, and loads and
+//! stores still exit for properties that hold one at run time.
+//!
+//! Methods found on a prototype become constants: the load of the property
+//! is checked against the object the prototype held at compile time (a
+//! valid prototype chain does not rule out assignments to the property), and
+//! uses of it, like calls, see that object as a constant.
+//!
+//! Every access emits all of its checks and loads; check elimination (see
+//! `passes`) removes those that earlier ones make redundant.
+//!
+//! The caches of keyed accesses (`GetByValue`, `PutByValue`) have one entry
+//! per (shape, key) pair. With a key known at compile time, or a single key
+//! the cache saw (checked at run time), they are built like named accesses.
+
+use super::Flow;
+use super::GraphBuilder;
+use super::caches::Action;
+use super::caches::CacheEntry;
+use super::caches::Holder;
+use super::inlining::InlineValue;
+use crate::CompileFailure;
+use crate::bytecode::Instruction;
+use crate::bytecode::Operand;
+use crate::code::Dependency;
+use crate::code::ExitKind;
+use crate::code::Repr;
+use crate::ir::AccessorPart;
+use crate::ir::Block;
+use crate::ir::BranchCondition;
+use crate::ir::Comparison;
+use crate::ir::NodeId;
+use crate::ir::Op;
+use crate::ir::ShapeCheck;
+use crate::ir::value;
+use crate::snapshot::CellId;
+use crate::snapshot::Intrinsic;
+use crate::snapshot::NativeCallTarget;
+use crate::snapshot::PrimitiveReceiver;
+use crate::snapshot::keyed_feedback_bits;
+use ak::ZoneVec;
+
+/// A check that a key is the one a keyed access speculates on: `key` must
+/// be `expected`, the encoded key cell `cell`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KeyCheck {
+    key: NodeId,
+    expected: u64,
+    cell: CellId,
+}
+
+/// Cache entries of a keyed access for one key, and the check of the key.
+type KeyedEntries<'a> = (&'a [CacheEntry], Option<KeyCheck>);
+
+impl<'a, 'z> GraphBuilder<'a, 'z> {
+    /// The speculation gate: whether the current instruction may speculate
+    /// in a way that exits with `kind`. A speculation that already failed at
+    /// the same place is never made again.
+    pub(super) fn may_speculate(&self, kind: ExitKind) -> bool {
+        let executable = self.function.executable;
+        if executable.builtin {
+            let site = (executable.cell, self.function.pc, kind);
+            return !self.snapshot[self.snapshot.executables[0].builtin_exit_sites].contains(&site);
+        }
+        !self.snapshot[executable.exit_sites].contains(&(self.function.pc, kind))
+    }
+
+    pub(super) fn embed(&mut self, cell: CellId) {
+        if !self.graph.embedded_cells.contains(&cell) {
+            self.graph.embedded_cells.push(cell);
+        }
+    }
+
+    /// Embeds the environment in `fields`, which the frames of calls of
+    /// the function start with, for code that stores it as a constant.
+    pub(super) fn embed_frame_fields(&mut self, fields: crate::snapshot::FunctionFrameFields) {
+        if !fields.environment.is_null() {
+            self.embed(fields.environment);
+        }
+    }
+
+    /// Emits a node that may exit with the current instruction's eager frame
+    /// state. The value of a check is the input it refines (see
+    /// `Op::refined_input()`).
+    pub(super) fn emit_checked(
+        &mut self,
+        op: Op<'z>,
+        inputs: &[NodeId],
+        repr: Option<Repr>,
+    ) -> NodeId {
+        let repr = repr.or_else(|| self.graph.node(inputs[op.refined_input()?]).repr);
+        let frame_state = self.eager_frame_state();
+        let node = self.emit(op, inputs, repr);
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        node
+    }
+
+    /// `value`, refined: known to be an object, or the code exits. Objects
+    /// the code allocated need no check.
+    pub(super) fn check_object(&mut self, value: NodeId) -> NodeId {
+        if matches!(
+            self.graph.node(self.graph.unrefined(value)).op,
+            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. }
+        ) {
+            return value;
+        }
+        self.emit_checked(Op::CheckObject, &[value], None)
+    }
+
+    /// `object`, refined: known to have one of `shapes`, or the code exits.
+    pub(super) fn check_shapes(&mut self, object: NodeId, shapes: &[ShapeCheck]) -> NodeId {
+        for shape in shapes {
+            self.embed(shape.shape);
+        }
+        let address = self.cell_address(object);
+        self.emit_checked(
+            Op::CheckShape {
+                shapes: self.graph.zone.alloc_slice_copy(shapes),
+            },
+            &[object, address],
+            None,
+        )
+    }
+
+    /// Makes sure that the `WatchpointSet` cell `validity` is still
+    /// valid: the code depends on it staying valid if it was when the
+    /// snapshot was taken (`valid`), and checks it otherwise.
+    pub(super) fn check_prototype_chain(&mut self, validity: CellId, valid: bool) {
+        self.embed(validity);
+        if valid {
+            self.assume(Dependency::WatchpointSetValid(validity));
+            return;
+        }
+        self.emit_checked(Op::CheckPrototypeChainValid { validity }, &[], None);
+    }
+
+    /// Makes the code depend on no `[[IsHTMLDDA]]` object existing, if none
+    /// existed when the snapshot was taken, for the current instruction,
+    /// which tests the truthiness, type or loose equality with null of a
+    /// value. Code depending on it treats every object as truthy, of type
+    /// "object" or "function", and not loosely equal to null.
+    pub(super) fn assume_no_htmldda_objects(&mut self) {
+        if self.runtime.no_htmldda_objects {
+            self.assume(Dependency::NoHtmlDdaObjects);
+        }
+    }
+
+    /// Makes the code depend on `dependency` (see `Op::AssumeValid`) from
+    /// the current instruction on.
+    pub(super) fn assume(&mut self, dependency: Dependency) {
+        self.graph.depend_on(dependency);
+        self.emit_checked(Op::AssumeValid, &[], None);
+    }
+
+    pub(super) fn load_named(&mut self, object: NodeId, offset: u32) -> NodeId {
+        self.load_named_holding(object, offset, false)
+    }
+
+    /// Loads the named property at `offset` of `object`, which checks before
+    /// ensure holds data if `holds_data`.
+    pub(super) fn load_named_holding(
+        &mut self,
+        object: NodeId,
+        offset: u32,
+        holds_data: bool,
+    ) -> NodeId {
+        let address = self.cell_address(object);
+        let op = Op::LoadNamed { offset, holds_data };
+        if holds_data {
+            return self.emit(op, &[object, address], Some(Repr::Tagged));
+        }
+        self.emit_checked(op, &[object, address], Some(Repr::Tagged))
+    }
+
+    pub(super) fn store_named(&mut self, object: NodeId, offset: u32, value: NodeId) {
+        self.store_named_holding(object, offset, value, false);
+    }
+
+    /// Stores into the named property at `offset` of `object`, which checks
+    /// before ensure holds data if `holds_data`.
+    pub(super) fn store_named_holding(
+        &mut self,
+        object: NodeId,
+        offset: u32,
+        value: NodeId,
+        holds_data: bool,
+    ) {
+        let address = self.cell_address(object);
+        let op = Op::StoreNamed { offset, holds_data };
+        if holds_data {
+            self.emit(op, &[object, value, address], None);
+            return;
+        }
+        self.emit_checked(op, &[object, value, address], None);
+    }
+
+    /// Loads the property a `Get` entry describes, from the object itself or
+    /// from the prototype holding it.
+    pub(super) fn load_entry(&mut self, object: NodeId, entry: &CacheEntry) -> NodeId {
+        if let Action::GetMissing { prototype_chain } = entry.action {
+            self.emit_checked(Op::CheckPropertyAbsenceCacheable, &[object], None);
+            if let Some((validity, valid)) = prototype_chain {
+                self.check_prototype_chain(validity, valid);
+            }
+            return self.constant(value::UNDEFINED);
+        }
+        let Action::Get { holder, offset } = entry.action else {
+            unreachable!("only gets load");
+        };
+        let Holder::Prototype {
+            prototype,
+            validity,
+            valid,
+        } = holder
+        else {
+            return self.load_named_holding(object, offset, entry.property_holds_data);
+        };
+        self.check_prototype_chain(validity, valid);
+        self.embed(prototype);
+        let holder = self.boxed_object(prototype);
+        let holder = self.constant(holder);
+        match entry.prototype_property {
+            Some((expected, intrinsic)) if self.may_speculate(ExitKind::UnexpectedValue) => {
+                let bits = self.boxed_object(expected);
+                if let Some(intrinsic) = intrinsic {
+                    self.intrinsics.insert(bits, intrinsic);
+                }
+                if let Some(index) = entry.prototype_property_inline_executable {
+                    self.inlinable_functions.insert(bits, index);
+                }
+                if let Some(target) = entry.prototype_property_direct_call {
+                    self.direct_call_functions.insert(bits, target);
+                }
+                // NB: While the watchpoint set is valid, the prototype holds
+                //     the object in the property, which needs no load.
+                if let Some(watchpoint) = entry.prototype_property_watchpoint {
+                    self.embed(watchpoint);
+                    self.embed(expected);
+                    self.assume(Dependency::WatchpointSetValid(watchpoint));
+                    return self.constant(bits);
+                }
+                self.load_constant_named(holder, offset, expected)
+            }
+            _ => self.load_named(holder, offset),
+        }
+    }
+
+    /// Loads property `offset` of `holder`, which held the object `expected`
+    /// at compile time, as a constant: the load is checked against it.
+    pub(super) fn load_constant_named(
+        &mut self,
+        holder: NodeId,
+        offset: u32,
+        expected: CellId,
+    ) -> NodeId {
+        self.embed(expected);
+        let expected = self.boxed_object(expected);
+        let constant = self.constant(expected);
+        let loaded = self.load_named(holder, offset);
+        self.emit_checked(
+            Op::CheckValue {
+                expected,
+                kind: ExitKind::UnexpectedValue,
+            },
+            &[loaded],
+            None,
+        );
+        constant
+    }
+
+    /// Builds `dst = base.property` as the method `%String.prototype%` or `%Number.prototype%` holds, for a cache that
+    /// only ever looked the property up for strings or for numbers: other values exit. Returns false, having built
+    /// nothing, if it cannot speculate.
+    ///
+    /// OPTIMIZATION: The method is a constant while its watchpoint set is valid, so a call of it needs no lookup, and
+    ///               no check of what it calls.
+    pub(super) fn try_build_primitive_method(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let method = self.snapshot[self.function.executable.property_caches]
+            .get(cache as usize)
+            .and_then(|cache| cache.primitive_method);
+        let Some(method) = method else {
+            return Ok(false);
+        };
+        if !self.may_speculate(ExitKind::BadType) || !self.may_speculate(ExitKind::UnexpectedValue)
+        {
+            return Ok(false);
+        }
+        let value = self.read(base)?;
+        if method.receiver == PrimitiveReceiver::Number {
+            self.number(value);
+            self.embed(method.watchpoint);
+            self.embed(method.method);
+            self.assume(Dependency::WatchpointSetValid(method.watchpoint));
+            let bits = self.boxed_object(method.method);
+            if let Some(intrinsic) = method.intrinsic {
+                self.intrinsics.insert(bits, intrinsic);
+            }
+            let constant = self.constant(bits);
+            self.write(dst, constant)?;
+            return Ok(true);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_with_instead_of_slow_path(&mut slow_paths, ExitKind::BadType);
+        self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
+        self.embed(method.watchpoint);
+        self.embed(method.method);
+        self.assume(Dependency::WatchpointSetValid(method.watchpoint));
+        let bits = self.boxed_object(method.method);
+        if let Some(intrinsic) = method.intrinsic {
+            self.intrinsics.insert(bits, intrinsic);
+        }
+        let constant = self.constant(bits);
+        self.end_hot_path(&mut slow_paths, &[constant]);
+        let result = self
+            .join_hot_paths(slow_paths)
+            .expect("GetById has a value");
+        self.write(dst, result)?;
+        Ok(true)
+    }
+
+    /// Builds `dst = base.property` from the instruction's property cache.
+    /// Returns false, having built nothing that matters, if it cannot speculate.
+    pub(super) fn try_build_get_by_id(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some(entries) = self
+            .cache_entries(cache)
+            .or_else(|| self.megamorphic_entries_for_known_shape(cache, base))
+        else {
+            return Ok(false);
+        };
+        self.build_get(dst, base, entries, None)
+    }
+
+    /// Loads a cached getter value from the receiver, after checking the
+    /// accessor's identity and the prototype chain that found it.
+    pub(super) fn try_build_cached_getter(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(false);
+        };
+        let first = entries[0];
+        let Some(accessor) = first.accessor_function else {
+            return Ok(false);
+        };
+        let Some(offset) = accessor.cached_value_offset else {
+            return Ok(false);
+        };
+        let location @ Some((Some(_), _)) = first.accessor_location(AccessorPart::Getter) else {
+            return Ok(false);
+        };
+        let same_cached_getter = entries.iter().all(|entry| {
+            entry.holds_accessor
+                && entry.accessor_location(AccessorPart::Getter) == location
+                && entry.accessor_function.is_some_and(|entry_accessor| {
+                    entry_accessor.function == accessor.function
+                        && entry_accessor.cached_value_offset == accessor.cached_value_offset
+                })
+        });
+        let gates = [
+            ExitKind::NotObject,
+            ExitKind::BadShape,
+            ExitKind::UnexpectedValue,
+        ];
+        if !same_cached_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return Ok(false);
+        }
+        let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
+        debug_assert!(getter.is_none(), "all entries have the same checked getter");
+        let value = self.load_named(object, offset);
+        self.write(dst, value)?;
+        Ok(true)
+    }
+
+    /// Arrays whose magical length property was the only receiver kind seen
+    /// need no property lookup or fallback call. Lengths above i32::MAX exit
+    /// before boxing, so the interpreter can produce their double value.
+    pub(super) fn try_build_array_length(
+        &mut self,
+        instruction: &Instruction,
+        dst: Operand,
+        base: Operand,
+    ) -> Result<bool, CompileFailure> {
+        if self.keyed_feedback_bits(instruction) != Some(keyed_feedback_bits::MAGICAL_LENGTH)
+            || !self.may_speculate(ExitKind::BadType)
+            || !self.may_speculate(ExitKind::Overflow)
+        {
+            return Ok(false);
+        }
+        let object = self.read(base)?;
+        let array = self.emit_checked(Op::CheckArray, &[object], Some(Repr::Tagged));
+        let address = self.cell_address(array);
+        let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
+        let length = self.emit_checked(Op::CheckNonNegativeInt32, &[length], Some(Repr::Int32));
+        let boxed = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        self.write(dst, boxed)?;
+        Ok(true)
+    }
+
+    /// Builds `dst = base.length` for typed arrays, whose `length` the
+    /// instruction's cache entries all found to be the getter of
+    /// `%TypedArray%.prototype.length` on the same prototype: the length the
+    /// typed array caches, after checking the getter and that the object is
+    /// a typed array. Typed arrays without a cached length (empty, detached
+    /// or viewing a resizable buffer) exit, or take the instruction's slow
+    /// path where that happened before.
+    pub(super) fn try_build_typed_array_length(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(false);
+        };
+        let first = entries[0];
+        let Some(getter) = first.accessor_function else {
+            return Ok(false);
+        };
+        let location @ Some((Some(_), _)) = first.accessor_location(AccessorPart::Getter) else {
+            return Ok(false);
+        };
+        // NB: Typed arrays of each kind reach the getter through the prototype
+        //     of their kind, so each kind's entries have their own validity cell.
+        let same_length_getter = getter.intrinsic == Some(Intrinsic::TypedArrayPrototypeLength)
+            && entries.iter().all(|entry| {
+                entry.holds_accessor
+                    && entry.accessor_location(AccessorPart::Getter) == location
+                    && entry.accessor_function.map(|accessor| accessor.function)
+                        == Some(getter.function)
+            });
+        let gates = [
+            ExitKind::NotObject,
+            ExitKind::BadShape,
+            ExitKind::UnexpectedValue,
+            ExitKind::BadElements,
+        ];
+        if !same_length_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return Ok(false);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        // NB: Exiting instead of running the slow path keeps loops bounded by the length free of code that may
+        //     change what they read.
+        self.exit_instead_of_slow_path(&mut slow_paths);
+        let (object, checked_getter) =
+            self.check_accessor_call(base, entries, AccessorPart::Getter)?;
+        debug_assert!(
+            checked_getter.is_none(),
+            "all entries have the same checked getter"
+        );
+        let typed_array = self.emit_checked(Op::CheckTypedArray, &[object], Some(Repr::Tagged));
+        let address = self.cell_address(typed_array);
+        let length = self.emit(Op::LoadTypedArrayLength, &[address], Some(Repr::Int32));
+        let zero = self.int32_constant(0);
+        let length = self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::Int32(Comparison::GreaterThan),
+            &[length, zero],
+            true,
+        );
+        let length = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        let result = self.join_slow_paths(slow_paths, Some(length));
+        self.write(dst, result.expect("GetLength has a value"))?;
+        Ok(true)
+    }
+
+    /// The entries of the instruction's property cache if they all call the
+    /// `part` of the same accessor property with functions of the same
+    /// executable (see `try_inline_getter()`), with the index of that
+    /// executable in the snapshot.
+    fn accessor_call_entries(
+        &self,
+        cache: u32,
+        part: AccessorPart,
+    ) -> Option<(&'a [CacheEntry], u32)> {
+        let entries = self.cache_entries(cache)?;
+        let first = entries[0];
+        let executable_of = |entry: &CacheEntry| {
+            let index = entry.accessor_function?.inline_executable?;
+            Some(self.snapshot.executables.get(index as usize)?.cell)
+        };
+        let location = first.accessor_location(part)?;
+        let index = first.accessor_function?.inline_executable?;
+        let executable = executable_of(&first)?;
+        let same_executable = entries.iter().all(|entry| {
+            entry.calls_accessor(part)
+                && entry.accessor_location(part) == Some(location)
+                && executable_of(entry) == Some(executable)
+        });
+        let gates = [
+            ExitKind::NotObject,
+            ExitKind::BadShape,
+            ExitKind::BadCallTarget,
+        ];
+        if !same_executable || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return None;
+        }
+        Some((entries, index))
+    }
+
+    /// The entries of the instruction's property cache if they all call the
+    /// `part` of the same accessor property (at one offset of the receiver,
+    /// or of one prototype) with the same raw native function, with the
+    /// target through which JIT code calls it (see `try_build_native_getter()`).
+    fn native_accessor_entries(
+        &self,
+        cache: u32,
+        part: AccessorPart,
+    ) -> Option<(&'a [CacheEntry], NativeCallTarget)> {
+        let entries = self.cache_entries(cache)?;
+        let first = entries[0];
+        let accessor = first.accessor_function?;
+        let mut target = accessor.native?;
+        let location = first.accessor_location(part)?;
+        let same_accessor = entries.iter().all(|entry| {
+            entry.holds_accessor
+                && entry.accessor_location(part) == Some(location)
+                && entry.accessor_function.map(|accessor| accessor.function)
+                    == Some(accessor.function)
+        });
+        let gates = [
+            ExitKind::NotObject,
+            ExitKind::BadShape,
+            ExitKind::UnexpectedValue,
+        ];
+        if !same_accessor || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return None;
+        }
+        // NB: Like the interpreter, read a getter's value without calling it only for shapes it ran on.
+        let validated = |entry: &CacheEntry| {
+            entry
+                .accessor_function
+                .and_then(|accessor| accessor.native)
+                .is_some_and(|native| native.direct_getter.is_some())
+        };
+        if !entries.iter().all(validated) {
+            target.direct_getter = None;
+        }
+        Some((entries, target))
+    }
+
+    /// For a native accessor call of the instruction being built, whose
+    /// operands `operands` are its `this` value and argument: 0 in the
+    /// compiled function, and in an inlined callee, the bytes of the frames
+    /// of the inlined calls it is in, which it runs without (see
+    /// `Op::CallDirect`). `None` if it cannot run without them.
+    ///
+    /// Those frames must all run in the compiled function's script (see
+    /// `inlined_frames_run_in_compiled_function_script()`). The legacy
+    /// `arguments` of those that have them come from their frame states, so
+    /// the operands must all be values.
+    fn native_accessor_inlined_frame_bytes(&self, operands: &[Operand]) -> Option<u32> {
+        let Some(call) = self.function.inline.as_ref() else {
+            return Some(0);
+        };
+        // NB: The runtime links the frames of the inlined calls to the
+        //     accessor's frame at a `GetById`, `GetLength` or `PutById` only.
+        let instruction = &self.function.instructions[self.function.instruction_index].instruction;
+        if !matches!(
+            instruction,
+            Instruction::GetById { .. }
+                | Instruction::GetLength { .. }
+                | Instruction::PutById { .. }
+        ) || operands
+            .iter()
+            .any(|operand| self.holds_virtual_arguments(*operand))
+            || !self.inlined_frames_run_in_compiled_function_script()
+        {
+            return None;
+        }
+        u32::try_from(call.frame_bytes)
+            .ok()
+            .filter(|bytes| *bytes != 0)
+    }
+
+    /// A `CallNativeAccessor` node calling the `part` of an accessor, the
+    /// raw native function `target`, with `inputs`, whose frame state resumes
+    /// after the instruction with its result in `dst`, without the frames of
+    /// `inlined_frame_bytes` of the inlined calls it is in.
+    fn emit_native_accessor_call(
+        &mut self,
+        part: AccessorPart,
+        target: NativeCallTarget,
+        inputs: &[NodeId],
+        dst: u32,
+        inlined_frame_bytes: u32,
+    ) -> NodeId {
+        let argument_count = inputs.len() as u64 - 1;
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * argument_count);
+        self.embed(target.function);
+        self.embed(target.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        let op = Op::CallNativeAccessor {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes,
+            part,
+            target,
+        };
+        let node = self.emit(op, inputs, Some(Repr::Tagged));
+        let frame_state = self.resume_after_frame_state(dst);
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        node
+    }
+
+    /// Builds `dst = base.property` for a property that holds an accessor
+    /// whose getter is a raw native function, like the getters of platform
+    /// objects, as a direct call of it: the instruction's cache entries must
+    /// all find the same getter at the same place (see
+    /// `native_accessor_entries()`).
+    pub(super) fn try_build_native_getter(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some((entries, target)) = self.native_accessor_entries(cache, AccessorPart::Getter)
+        else {
+            return Ok(false);
+        };
+        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base]) else {
+            return Ok(false);
+        };
+        let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
+        debug_assert!(getter.is_none(), "all entries have the same checked getter");
+        let value = self.emit_native_accessor_call(
+            AccessorPart::Getter,
+            target,
+            &[object],
+            dst.raw(),
+            inlined_frame_bytes,
+        );
+        self.write(dst, value)?;
+        Ok(true)
+    }
+
+    /// Builds `base.property = src` for a property that a prototype holds as
+    /// an accessor whose setter is a raw native function, as a direct call of
+    /// it, like `try_build_native_getter()`.
+    pub(super) fn try_build_native_setter(
+        &mut self,
+        base: Operand,
+        src: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some((entries, target)) = self.native_accessor_entries(cache, AccessorPart::Setter)
+        else {
+            return Ok(false);
+        };
+        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base, src])
+        else {
+            return Ok(false);
+        };
+        let value = self.read(src)?;
+        let (object, setter) = self.check_accessor_call(base, entries, AccessorPart::Setter)?;
+        debug_assert!(setter.is_none(), "all entries have the same checked setter");
+        self.emit_native_accessor_call(
+            AccessorPart::Setter,
+            target,
+            &[object, value],
+            Operand::INVALID,
+            inlined_frame_bytes,
+        );
+        Ok(true)
+    }
+
+    /// Checks that `base` is an object of the shapes of `entries`, which all
+    /// call the `part` of the accessor at their property offset, and that
+    /// the accessor has the function the entries saw: in the object, or in
+    /// the entries' prototype with the prototype chain of every entry
+    /// unchanged. Returns
+    /// the checked receiver and, if the inlined call must check the function
+    /// and run it with its own environment, the function as a value. The
+    /// function is absent if it is the one the entries
+    /// saw.
+    ///
+    /// NB: Accessors of objects of one shape can have other functions, such
+    ///     as closures of one executable made for each object. Their calls
+    ///     are inlined for the executable once a check of the function
+    ///     itself failed at the access, or if the entries saw several.
+    fn check_accessor_call(
+        &mut self,
+        base: Operand,
+        entries: &[CacheEntry],
+        part: AccessorPart,
+    ) -> Result<(NodeId, Option<NodeId>), CompileFailure> {
+        let first = entries[0];
+        let object = self.read(base)?;
+        let object = self.check_object(object);
+        let work = self.work;
+        let shapes =
+            ZoneVec::from_iter_in(entries.iter().map(|entry| self.shape_guard(entry)), work);
+        let object = self.check_shapes(object, &shapes);
+        let (Action::Get { holder, offset } | Action::Set { holder, offset }) = first.action else {
+            unreachable!("accessor calls get or set");
+        };
+        let holder = match holder {
+            Holder::Prototype { prototype, .. } => {
+                let mut checked_validities = ZoneVec::new_in(self.work);
+                for entry in entries {
+                    let (Action::Get {
+                        holder:
+                            Holder::Prototype {
+                                validity, valid, ..
+                            },
+                        ..
+                    }
+                    | Action::Set {
+                        holder:
+                            Holder::Prototype {
+                                validity, valid, ..
+                            },
+                        ..
+                    }) = entry.action
+                    else {
+                        unreachable!("the entries call an accessor of the same prototype");
+                    };
+                    if !checked_validities.contains(&validity) {
+                        checked_validities.push(validity);
+                        self.check_prototype_chain(validity, valid);
+                    }
+                }
+                self.embed(prototype);
+                let prototype = self.boxed_object(prototype);
+                self.constant(prototype)
+            }
+            Holder::Receiver => object,
+        };
+        let address = self.cell_address(holder);
+        let function = first
+            .accessor_function
+            .expect("the entries call a function")
+            .function;
+        let one_function = entries.iter().all(|entry| {
+            entry
+                .accessor_function
+                .is_some_and(|accessor| accessor.function == function)
+        });
+        if one_function && self.may_speculate(ExitKind::UnexpectedValue) {
+            self.embed(function);
+            self.emit_checked(
+                Op::CheckAccessorFunction {
+                    offset,
+                    part,
+                    function,
+                },
+                &[holder, address],
+                None,
+            );
+            return Ok((object, None));
+        }
+        let function = self.emit_checked(
+            Op::LoadAccessorFunction { offset, part },
+            &[holder, address],
+            Some(Repr::Tagged),
+        );
+        Ok((object, Some(function)))
+    }
+
+    /// Builds `dst = base.property` for a property that holds an accessor,
+    /// as an inlined call of its getter: the instruction's cache entries
+    /// must all be for an own property at the same offset, or for the same
+    /// property of the same prototype, whose accessor must have the getter
+    /// it had when the snapshot was taken. Returns `None`, having built
+    /// nothing that matters, if it cannot.
+    pub(super) fn try_inline_getter(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Some((entries, index)) = self.accessor_call_entries(cache, AccessorPart::Getter) else {
+            return Ok(None);
+        };
+        if !self.may_inline_callee_case(index) {
+            return Ok(None);
+        }
+        let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
+        self.try_inline_getter_call(index, getter, InlineValue::Node(object), dst)
+    }
+
+    /// Builds `dst = base.property` for a polymorphic cache whose entries are
+    /// inlinable getters (with different executables or holders) or a mix of
+    /// inlinable getters and data/missing properties, switching on the
+    /// receiver's shape.
+    pub(super) fn try_inline_polymorphic_getter(
+        &mut self,
+        instruction: &Instruction,
+        dst: Operand,
+        base: Operand,
+        cache: u32,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(None);
+        };
+        if entries.len() < 2 {
+            return Ok(None);
+        }
+        let Some(dst_slot) = self.function.layout.tracked_index(dst) else {
+            return Ok(None);
+        };
+        if self.graph.legacy_arguments.contains(&dst.raw()) || self.holds_virtual_arguments(base) {
+            return Ok(None);
+        }
+        let gates = [
+            ExitKind::NotObject,
+            ExitKind::BadShape,
+            ExitKind::BadCallTarget,
+        ];
+        if !gates.into_iter().all(|kind| self.may_speculate(kind)) {
+            return Ok(None);
+        }
+        let mut has_inlinable_getter = false;
+        for entry in entries {
+            if entry.calls_accessor(AccessorPart::Getter) {
+                if let Some(index) = entry
+                    .accessor_function
+                    .and_then(|function| function.inline_executable)
+                    && self.may_inline_callee_case(index)
+                {
+                    has_inlinable_getter = true;
+                }
+            } else if !(matches!(entry.action, Action::Get { .. } | Action::GetMissing { .. })
+                && entry.is_data_access())
+            {
+                return Ok(None);
+            }
+        }
+        if !has_inlinable_getter {
+            return Ok(None);
+        }
+
+        let object = self.read(base)?;
+        let object = self.check_object(object);
+        let entries = self.entries_for_known_shape(object, entries);
+        let source = self.block;
+        let frame = self.frame.clone();
+        let frame_state = self.eager_frame_state();
+        let mut cases = ZoneVec::with_capacity_in(entries.len(), self.work);
+        for entry in entries {
+            let shape = self.shape_guard(entry);
+            let block = self.graph.add_block(Block {
+                predecessors: self.graph.list(&[source]),
+                ..self.graph.new_block()
+            });
+            self.order.push(block);
+            self.embed(shape.shape);
+            cases.push((shape, block, *entry));
+        }
+        let address = self.cell_address(object);
+        let zone = self.graph.zone;
+        let switch = self.set_control(
+            Op::ShapeSwitch {
+                shapes: zone.alloc_slice_from_iter(cases.iter().map(|(shape, _, _)| *shape)),
+                targets: zone.alloc_slice_from_iter(cases.iter().map(|(_, block, _)| *block)),
+            },
+            &[object, address],
+        );
+        self.graph.nodes[switch.index()].frame_state = Some(frame_state);
+
+        let mut results = ZoneVec::new_in(self.work);
+        let mut case_shapes = ZoneVec::new_in(self.work);
+        for (shape, block, entry) in cases {
+            self.block = block;
+            self.frame.clone_from(&frame);
+            self.function.eager_frame_state = None;
+            let refined = self.refine(BranchCondition::Shape(shape), true, &[object, address]);
+            let flow = if entry.calls_accessor(AccessorPart::Getter) {
+                let Action::Get { holder, offset } = entry.action else {
+                    unreachable!("getter entry must be a Get action");
+                };
+                let holder = match holder {
+                    Holder::Prototype {
+                        prototype,
+                        validity,
+                        valid,
+                    } => {
+                        self.check_prototype_chain(validity, valid);
+                        self.embed(prototype);
+                        let prototype = self.boxed_object(prototype);
+                        self.constant(prototype)
+                    }
+                    Holder::Receiver => refined,
+                };
+                let holder_address = self.cell_address(holder);
+                let accessor = entry
+                    .accessor_function
+                    .expect("getter entry has accessor function");
+                let getter = if self.may_speculate(ExitKind::UnexpectedValue) {
+                    self.embed(accessor.function);
+                    self.emit_checked(
+                        Op::CheckAccessorFunction {
+                            offset,
+                            part: AccessorPart::Getter,
+                            function: accessor.function,
+                        },
+                        &[holder, holder_address],
+                        None,
+                    );
+                    None
+                } else {
+                    Some(self.emit_checked(
+                        Op::LoadAccessorFunction {
+                            offset,
+                            part: AccessorPart::Getter,
+                        },
+                        &[holder, holder_address],
+                        Some(Repr::Tagged),
+                    ))
+                };
+                let index = accessor
+                    .inline_executable
+                    .expect("calls_accessor guarantees inline_executable");
+                match self.try_inline_getter_call(index, getter, InlineValue::Node(refined), dst)? {
+                    Some(flow) => flow,
+                    None => self.build_get_by_id(instruction)?,
+                }
+            } else {
+                let value = self.load_entry(refined, &entry);
+                self.write(dst, value)?;
+                Flow::Continue
+            };
+            if matches!(flow, Flow::Continue) {
+                let node = self.frame.slots[dst_slot].node;
+                debug_assert!(
+                    (0..frame.slots.len()).all(|slot| slot == dst_slot || frame.slots[slot] == self.frame.slots[slot]),
+                    "polymorphic getter cases change no slot but the destination"
+                );
+                results.push((self.block, node));
+                case_shapes.push(self.frame.fresh_shapes.take());
+            }
+        }
+        self.frame = frame;
+        self.function.eager_frame_state = None;
+        if results.is_empty() {
+            return Ok(Some(Flow::Ended));
+        }
+        let blocks = ZoneVec::from_iter_in(results.iter().map(|(block, _)| *block), self.work);
+        self.join_blocks(&blocks);
+        let mut values = ZoneVec::with_capacity_in(results.len(), self.work);
+        for (block, value) in &results {
+            values.push(self.tagged_at_end_of(*block, *value));
+        }
+        let result = if values.iter().all(|value| *value == values[0]) {
+            values[0]
+        } else {
+            self.add_phi(&values)
+        };
+        self.frame
+            .set_common_fresh_shapes(case_shapes.iter().map(|shapes| shapes.as_slice()));
+        self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `base.property = src` for a property that a prototype holds as
+    /// an accessor, as an inlined call of its setter, like
+    /// `try_inline_getter()`. The setter's result goes into a register
+    /// nothing reads before writing it again, if there is one.
+    pub(super) fn try_inline_setter(
+        &mut self,
+        base: Operand,
+        src: Operand,
+        cache: u32,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Some((entries, index)) = self.accessor_call_entries(cache, AccessorPart::Setter) else {
+            return Ok(None);
+        };
+        let Some(dst) = self.dead_register(&[base, src]) else {
+            return Ok(None);
+        };
+        let (_, setter) = self.check_accessor_call(base, entries, AccessorPart::Setter)?;
+        self.try_inline_setter_call(index, setter, base, src, dst)
+    }
+
+    /// A register other than `operands` that is dead after the current
+    /// instruction: nothing reads it before writing it again.
+    fn dead_register(&mut self, operands: &[Operand]) -> Option<Operand> {
+        let layout = self.function.layout;
+        let live = self.live_out(self.function.instruction_index);
+        let register = (crate::bytecode::RESERVED_REGISTER_COUNT..layout.number_of_registers)
+            .map(Operand::from_raw)
+            .find(|register| {
+                !operands.contains(register)
+                    && layout
+                        .tracked_index(*register)
+                        .is_some_and(|slot| !live.contains(slot))
+            });
+        self.release_slot_set(live);
+        register
+    }
+
+    /// Builds `dst = base[property]` for a string or symbol key from the
+    /// instruction's keyed property cache, like `try_build_get_by_id()`.
+    pub(super) fn try_build_get_by_value(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        property: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some((entries, key_check)) = self.keyed_cache_entries(cache, property)? else {
+            return Ok(false);
+        };
+        self.build_get(dst, base, entries, key_check)
+    }
+
+    /// Builds `base[property] = src` for a string or symbol key from the
+    /// instruction's keyed property cache, like `try_build_put_by_id()`.
+    pub(super) fn try_build_put_by_value(
+        &mut self,
+        base: Operand,
+        property: Operand,
+        src: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some((entries, key_check)) = self.keyed_cache_entries(cache, property)? else {
+            return Ok(false);
+        };
+        self.build_put(base, src, entries, key_check)
+    }
+
+    /// The entries of a keyed access's cache for the key in `key`: the key's
+    /// own if it is a constant, or those of the only key the cache saw, with
+    /// the key check to make (see `check_key()`). Returns nothing for other
+    /// keys.
+    fn keyed_cache_entries(
+        &mut self,
+        cache: u32,
+        key: Operand,
+    ) -> Result<Option<KeyedEntries<'a>>, CompileFailure> {
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(None);
+        };
+        if entries.iter().any(|entry| entry.key.is_none()) {
+            return Ok(None);
+        }
+        let key_of = |entry: &CacheEntry| entry.key.map(|(value, _)| value);
+        let key = self.read(key)?;
+        let key_value = match self.graph.constant_value(key) {
+            Some(bits) => bits,
+            None => {
+                let first = key_of(&entries[0]);
+                if !entries.iter().all(|entry| key_of(entry) == first)
+                    || !self.may_speculate(ExitKind::UnexpectedValue)
+                {
+                    return Ok(None);
+                }
+                first.expect("every entry has a key")
+            }
+        };
+        let entries = ZoneVec::from_iter_in(
+            entries
+                .iter()
+                .copied()
+                .filter(|entry| entry.key.is_some_and(|(value, _)| value == key_value)),
+            self.work,
+        )
+        .into_slice();
+        let Some((_, cell)) = entries.first().and_then(|entry| entry.key) else {
+            return Ok(None);
+        };
+        let key_check = self
+            .graph
+            .constant_value(key)
+            .is_none()
+            .then_some(KeyCheck {
+                key,
+                expected: key_value,
+                cell,
+            });
+        Ok(Some((entries, key_check)))
+    }
+
+    /// Checks that a key that is not a constant is the one speculated on.
+    fn check_key(&mut self, check: Option<KeyCheck>) {
+        let Some(check) = check else {
+            return;
+        };
+        self.embed(check.cell);
+        self.emit_checked(
+            Op::CheckValue {
+                expected: check.expected,
+                kind: ExitKind::UnexpectedValue,
+            },
+            &[check.key],
+            None,
+        );
+    }
+
+    /// Builds `dst = base.property` from cache entries for the property.
+    fn build_get(
+        &mut self,
+        dst: Operand,
+        base: Operand,
+        entries: &[CacheEntry],
+        key_check: Option<KeyCheck>,
+    ) -> Result<bool, CompileFailure> {
+        // NB: Loads of properties that hold accessors exit, so these are left to the instruction's handling, which
+        //     calls their getters, unless the getter is inlined (see `try_inline_getter()`).
+        let speculatable = entries.iter().all(|entry| {
+            matches!(entry.action, Action::Get { .. } | Action::GetMissing { .. })
+                && entry.is_data_access()
+        });
+        if !speculatable
+            || !self.may_speculate(ExitKind::NotObject)
+            || !self.may_speculate(ExitKind::BadShape)
+        {
+            return Ok(false);
+        }
+
+        self.check_key(key_check);
+        let object = self.read(base)?;
+        let object = self.check_object(object);
+        let result = self
+            .translate_entries(object, entries, |builder, entry, object| {
+                Some(builder.load_entry(object, entry))
+            })
+            .expect("every case loads a value");
+        self.write(dst, result)?;
+        Ok(true)
+    }
+
+    /// Builds `base.property = src` from the instruction's property cache,
+    /// for existing writable data properties.
+    pub(super) fn try_build_put_by_id(
+        &mut self,
+        base: Operand,
+        src: Operand,
+        cache: u32,
+    ) -> Result<bool, CompileFailure> {
+        let Some(entries) = self.cache_entries(cache) else {
+            return Ok(false);
+        };
+        self.build_put(base, src, entries, None)
+    }
+
+    /// Builds `base.property = src` from cache entries for the property.
+    fn build_put(
+        &mut self,
+        base: Operand,
+        src: Operand,
+        entries: &[CacheEntry],
+        key_check: Option<KeyCheck>,
+    ) -> Result<bool, CompileFailure> {
+        let speculatable = entries
+            .iter()
+            .all(|entry| matches!(entry.action, Action::Set { .. }) && entry.is_data_access());
+        if !speculatable
+            || !self.may_speculate(ExitKind::NotObject)
+            || !self.may_speculate(ExitKind::BadShape)
+        {
+            return Ok(false);
+        }
+
+        self.check_key(key_check);
+        let object = self.read(base)?;
+        let value = self.read(src)?;
+        let object = self.check_object(object);
+        self.translate_entries(object, entries, |builder, entry, object| {
+            let Action::Set { offset, .. } = entry.action else {
+                unreachable!("only sets store");
+            };
+            builder.store_named_holding(object, offset, value, entry.property_holds_data);
+            None
+        });
+        Ok(true)
+    }
+}

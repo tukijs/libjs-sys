@@ -2,6 +2,7 @@
 """Package an exact native build and validate it by linking a fresh Rust consumer."""
 import argparse
 import hashlib
+import gzip
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import build
 
 ROOT = build.REPOSITORY
 ARCHIVES = {
+    "libjs_host_loop": ".",
     "lagom-gc": "Libraries/LibGC",
     "lagom-threading": "Libraries/LibThreading",
     "lagom-core": "Libraries/LibCore",
@@ -82,16 +84,27 @@ def notices(stage, native):
             (dest / ("icu-" + Path(member.name).name)).write_bytes(archive.extractfile(member).read())
 
 def pack(stage, output, windows):
+    files = sorted(path for path in stage.rglob("*") if path.is_file())
     if windows:
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-            for p in sorted(stage.rglob("*")):
-                if p.is_file():
-                    z.write(p, p.relative_to(stage).as_posix())
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in files:
+                info = zipfile.ZipInfo(path.relative_to(stage).as_posix())
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with path.open("rb") as source, archive.open(info, "w") as destination:
+                    shutil.copyfileobj(source, destination)
     else:
-        with tarfile.open(output, "w:gz") as tar:
-            for p in sorted(stage.rglob("*")):
-                if p.is_file():
-                    tar.add(p, arcname=p.relative_to(stage).as_posix())
+        with output.open("wb") as stream, gzip.GzipFile(
+            filename="", mode="wb", fileobj=stream, mtime=0,
+        ) as compressed, tarfile.open(fileobj=compressed, mode="w") as archive:
+            for path in files:
+                info = tarfile.TarInfo(path.relative_to(stage).as_posix())
+                info.size = path.stat().st_size
+                info.mode = 0o644
+                with path.open("rb") as source:
+                    archive.addfile(info, source)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -101,10 +114,13 @@ def main():
     parser.add_argument("--recipe", required=True)
     parser.add_argument("--local-only", action="store_true", help="stage native libraries without a release smoke test")
     args = parser.parse_args()
+    engine = json.loads((ROOT / "engine.lock.json").read_text())
+    if engine["ladybird"] != args.revision:
+        raise SystemExit("Import matching Rust engine sources before packaging native archives")
     target = build.host_target()
     if target != args.target:
         raise SystemExit(f"runner target {target} does not match {args.target}")
-    native = Path(os.environ.get("TUKI_LIBJS_NATIVE_DIR", ROOT / "target/libjs-native")) / target
+    native = Path(os.environ.get("LIBJS_NATIVE_DIR", ROOT / "target/libjs-native")) / target
     config = json.loads((native / "configuration.json").read_text())
     if config["ladybird"] != args.revision or config["target"] != target:
         raise SystemExit("build metadata does not match requested release")
@@ -120,7 +136,7 @@ def main():
         filename = archive_name(name, windows)
         copy_archive(native / "icu/lib" / filename, lib / filename)
     if windows:
-        compiler = os.environ.get("TUKI_LIBJS_CLANG", "clang-cl")
+        compiler = os.environ.get("LIBJS_CLANG", "clang-cl")
         builtins = Path(subprocess.check_output([compiler, "--print-file-name=clang_rt.builtins-x86_64.lib"], text=True).strip())
         copy_archive(builtins, lib / builtins.name)
         # Include LLVM license for the redistributed compiler-rt archive.
@@ -140,20 +156,9 @@ def main():
         raise SystemExit("missing LLVM license")
     shutil.copyfile(llvm_license, stage / "licenses/LLVM-LICENSE.TXT")
 
-    # Use the staged archives rather than the CMake archive search paths. The support
-    # library exists only to give the test VM a LibCore event loop.
-    env = os.environ | {
-        "RUSTUP_TOOLCHAIN": config["rust"],
-        "LIBJS_PACKAGE_LIB": str(lib.resolve()),
-        "LIBJS_SMOKE_SUPPORT": str((native / "build").resolve()),
-        "CARGO_TARGET_DIR": str((ROOT / "target/smoke").resolve()),
-    }
-    if not args.local_only:
-        subprocess.run(["cargo", "+" + config["rust"], "run", "--release", "--manifest-path", str(ROOT / "smoke/Cargo.toml")],
-                       cwd=ROOT, env=env, check=True)
-
     manifest = {
         "schema": 1, "ladybird": args.revision, "recipe": args.recipe, "target": target,
+        "engine": digest(ROOT / "engine.lock.json"),
         "build": config, "kind": "native-static-dependencies",
         "link_order": [*ARCHIVES, *ICU],
         "files": {p.relative_to(stage).as_posix(): digest(p)
@@ -165,6 +170,17 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     output = args.output / (target + (".zip" if windows else ".tar.gz"))
     pack(stage, output, windows)
+    environment = os.environ | {
+        "LIBJS_ARCHIVE": str(output.resolve()),
+        "LIBJS_ARCHIVE_SHA256": digest(output),
+        "LIBJS_OFFLINE": "1",
+        "CARGO_TARGET_DIR": str((ROOT / "target/smoke").resolve()),
+    }
+    environment.pop("LIBJS_FROM_SOURCE", None)
+    subprocess.run([
+        "cargo", "+" + config["rust"], "run", "--release",
+        "--manifest-path", str(ROOT / "smoke/Cargo.toml"),
+    ], cwd=ROOT, env=environment, check=True)
     print(f"{output}: {digest(output)}")
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ TARGETS = {
 }
 def main():
     root, revision, recipe = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    engine = hashlib.sha256((Path(__file__).resolve().parents[1] / "engine.lock.json").read_bytes()).hexdigest()
     checksums = []
     assets = {}
     expected = {target + suffix for target, suffix in TARGETS.items()}
@@ -30,6 +31,8 @@ def main():
         else:
             with tarfile.open(path) as tar:
                 manifest = json.load(tar.extractfile("manifest.json"))
+        if manifest.get("engine") != engine:
+            raise SystemExit(f"engine snapshot mismatch: {name}")
         if (manifest["ladybird"], manifest["recipe"], manifest["target"]) != (revision, recipe, target):
             raise SystemExit(f"metadata mismatch: {name}")
         with path.open("rb") as stream:
@@ -38,7 +41,7 @@ def main():
         checksums.append(f"{digest}  {name}")
     (root / "SHA256SUMS").write_text("\n".join(checksums) + "\n")
     (root / "release.json").write_text(json.dumps({
-        "schema": 1, "ladybird": revision, "recipe": recipe, "assets": assets,
+        "schema": 1, "ladybird": revision, "recipe": recipe, "engine": engine, "assets": assets,
     }, indent=2) + "\n")
 if __name__ == "__main__":
     main()

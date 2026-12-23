@@ -6,20 +6,34 @@ rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/tukijs/libjs-sys"
 homepage = "https://github.com/tukijs/libjs-sys"
-description = "Static native dependencies for Ladybird's Rust LibJS API"
+description = "Pinned Ladybird LibJS engine and native embedding dependencies"
 readme = "README.md"
 links = "libjs"
 keywords = ["libjs", "ladybird", "javascript", "ffi"]
 categories = ["external-ffi-bindings"]
-publish = ["crates-io"]
+publish = false
 
 [workspace]
-exclude = ["smoke", "third_party"]
+exclude = ["smoke", "third_party", "vendor/ladybird"]
 
 [features]
-default = ["link"]
+default = ["link", "engine"]
 link = []
 from-source = []
+engine = ["dep:libjs_rust", "dep:libgc_rust", "dep:libtextcodec_rust", "unicode", "regex"]
+unicode = ["dep:libunicode_rust"]
+regex = ["dep:libregex_rust", "dep:libregex_compiler"]
+wasm = ["engine", "dep:libwasm_engine"]
+
+[dependencies]
+ak = { path = "vendor/ladybird/AK/Rust" }
+libjs_rust = { path = "vendor/ladybird/Libraries/LibJS/Rust", optional = true }
+libgc_rust = { path = "vendor/ladybird/Libraries/LibGC/Rust", optional = true }
+libtextcodec_rust = { path = "vendor/ladybird/Libraries/LibTextCodec/Rust", optional = true }
+libunicode_rust = { path = "vendor/ladybird/Libraries/LibUnicode/Rust", features = ["idna"], optional = true }
+libregex_rust = { path = "vendor/ladybird/Libraries/LibRegex/Rust", optional = true }
+libregex_compiler = { path = "vendor/ladybird/Libraries/LibRegex/Compiler/Rust", optional = true }
+libwasm_engine = { path = "vendor/ladybird/Libraries/LibWasm/Engine", features = ["libgc"], optional = true }
 
 [build-dependencies]
 flate2 = "1"

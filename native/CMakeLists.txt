@@ -16,14 +16,14 @@ if(APPLE)
 endif()
 
 set(LADYBIRD_SOURCE_DIR "" CACHE PATH "Pinned Ladybird checkout")
-set(TUKI_LADYBIRD_REVISION "" CACHE STRING "Expected Ladybird revision")
+set(LIBJS_LADYBIRD_REVISION "" CACHE STRING "Expected Ladybird revision")
 set(LLVM_LIBC_INCLUDE_DIR "" CACHE PATH "Directory containing llvm-libc/")
 set(BUILD_SHARED_LIBS OFF)
 set(ENABLE_INSTALL_HEADERS OFF)
 set(ENABLE_JS_JIT ON)
 set(LADYBIRD_BASELINE_CPU_TARGET ON)
 set(LADYBIRD_BROWSER_NAME "LibJS")
-set(LADYBIRD_BROWSER_VERSION "${TUKI_LADYBIRD_REVISION}")
+set(LADYBIRD_BROWSER_VERSION "${LIBJS_LADYBIRD_REVISION}")
 list(APPEND CMAKE_MODULE_PATH "${LADYBIRD_SOURCE_DIR}/Meta/CMake")
 
 find_package(Git REQUIRED)
@@ -33,8 +33,8 @@ execute_process(
     OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY
 )
-if(NOT ladybird_revision STREQUAL TUKI_LADYBIRD_REVISION)
-    message(FATAL_ERROR "Expected Ladybird ${TUKI_LADYBIRD_REVISION}, found ${ladybird_revision}")
+if(NOT ladybird_revision STREQUAL LIBJS_LADYBIRD_REVISION)
+    message(FATAL_ERROR "Expected Ladybird ${LIBJS_LADYBIRD_REVISION}, found ${ladybird_revision}")
 endif()
 
 include(FetchContent)
@@ -101,5 +101,9 @@ foreach(library IN ITEMS
     add_subdirectory("${LADYBIRD_SOURCE_DIR}/${library}" "${library}")
 endforeach()
 
-add_library(libjs_smoke_support STATIC smoke.cpp)
-target_link_libraries(libjs_smoke_support PRIVATE LibCore)
+add_library(libjs_host_loop STATIC host_loop.cpp)
+target_link_libraries(libjs_host_loop PRIVATE LibCore LibGC)
+target_compile_definitions(libjs_host_loop PRIVATE
+    LIBJS_ENGINE_REVISION="${LIBJS_LADYBIRD_REVISION}"
+    LIBJS_ENGINE_SNAPSHOT="${LIBJS_ENGINE_SNAPSHOT}"
+)

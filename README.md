@@ -4,43 +4,52 @@ Prebuilt static native libraries for embedding [Ladybird's LibJS](https://github
 
 [![Build and publish](https://github.com/tukijs/libjs-sys/actions/workflows/release.yml/badge.svg)](https://github.com/tukijs/libjs-sys/actions/workflows/release.yml)
 
-This is a build and distribution repository, not a fork of Ladybird. Upstream source is checked out at an exact commit and is not modified. The archives contain the native C++ dependencies of LibJS's Rust API. The Rust engine itself is compiled by the consumer with Cargo from the same upstream revision. There is no Tuki event-loop adapter or precompiled Rust ABI in these releases.
+`libjs-sys` owns the pinned Ladybird Rust engine, raw FFI bindings, C++ host callback
+adapter, native dependencies, and build and link configuration. It can be used without
+Tuki. The host supplies scheduling through `libjs_sys::ffi::Callbacks`; Tuki implements
+those callbacks with Tokio.
 
 ## Installation
 
-You can install `libjs-sys` from crates.io or directly from this repository.
-
-### Install from crates.io
+During development, use the repository directly:
 
 ```toml
 [dependencies]
-libjs-sys = "0.1"
+libjs-sys = { path = "../libjs-sys" }
 ```
 
-### Install from git
+Git consumers can pin a reviewed commit after its matching native release is available.
+The vendored upstream Rust crates currently use path dependencies and cannot be uploaded
+as part of a single crates.io package. The previously published dependency-only crate
+remains available, but it does not expose this integrated engine API.
 
-```toml
-[dependencies]
-libjs-sys = { git = "https://github.com/tukijs/libjs-sys", rev = "<reviewed commit>" }
-```
+Use `libjs_sys::libjs_rust::api` for engine embedding. The `ak`, `libgc_rust`,
+`libtextcodec_rust`, `libunicode_rust`, and regex crates are re-exported from the same
+source snapshot. Enable `wasm` for `libwasm_engine`. See [smoke](smoke/src/main.rs)
+for a standalone VM and callback example.
 
-The build script defaults to a checksum-pinned release, downloads it once into the Cargo cache, verifies the archive and its manifest, and emits native link instructions. The engine's Rust crates must still be resolved separately from the exact Ladybird revision exposed by `libjs_sys::LADYBIRD_REVISION`. This crate does not supply a VM or install an event loop. Embedders must handle upstream Rust crate build requirements (including `LADYBIRD_LINKS_AK=1` where required) and their own C++ adapter, if any. Cargo build-script metadata exposes `DEP_LIBJS_INCLUDE`, `DEP_LIBJS_LIB`, and `DEP_LIBJS_REVISION` to direct dependents.
+`artifacts.lock.json` pins the native revision and immutable archive checksums.
+`engine.lock.json` records the same revision and hashes the imported Rust sources.
+Each archive also records the engine snapshot hash. The loader rejects mismatched
+revisions, snapshots, link order, targets, or file checksums.
 
-The checked-in [`artifacts.lock.json`](artifacts.lock.json) pins an immutable release and the SHA-256 checksum of every supported target. After successful publication, CI verifies the immutable release and commits an updated lockfile to `main` with `[skip ci]`. Unchanged pins are skipped, and retries of older releases cannot replace a newer pin. To pin a particular release manually (including a deliberate rollback), run `python3 scripts/pin.py <exact-tag>` and review the resulting lock file before committing. Normal builds never fetch an unpinned latest release. Public download access requires a public repository or an HTTPS mirror.
+| Variable | Behavior |
+| --- | --- |
+| `LIBJS_FROM_SOURCE=1` | Build native dependencies locally, also available as feature `from-source` |
+| `LIBJS_ARCHIVE` | Use a local archive for the target |
+| `LIBJS_ARCHIVE_SHA256` | Expected checksum, required for an unpublished local archive |
+| `LIBJS_CACHE_DIR` | Override the Cargo-home archive and source-build cache |
+| `LIBJS_MIRROR` | HTTPS base URL for native archive downloads |
+| `LIBJS_OFFLINE=1` | Disable archive downloads |
+| `LIBJS_PYTHON` | Python interpreter for source builds |
+| `LIBJS_NATIVE_DIR` | Native output directory for the Python build tools |
+| `LIBJS_CLANG` | Clang executable override for Linux and Windows source builds |
 
-| Variable               | Behavior                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------ |
-| `LIBJS_FROM_SOURCE=1`  | Build native libraries locally (also available as Cargo feature `from-source`) |
-| `LIBJS_ARCHIVE`        | Use a local archive for the target                                             |
-| `LIBJS_ARCHIVE_SHA256` | Explicit checksum for a local archive; required if unpinned                    |
-| `LIBJS_CACHE_DIR`      | Override the default Cargo-home archive cache                                  |
-| `LIBJS_MIRROR`         | HTTPS base URL replacing the GitHub releases/download path                     |
-| `LIBJS_OFFLINE=1`      | Disable downloads by this build script                                         |
-| `LIBJS_PYTHON`         | Python interpreter used for opt-in source builds                               |
-
-The default `link` feature emits the native link directives. Embedders that need to manage final archive order themselves can disable default features and use the `DEP_LIBJS_*` metadata instead.
-
-Source builds are currently host-native only. They need the full native toolchain described below. Prebuilt archives do not require the Python build scripts.
+Prebuilt consumers compile the Rust engine and its generated interpreter assembly
+with Cargo and a C toolchain, then link the host adapter from the archive. They need no C++ bridge compiler, ICU installation, Ladybird checkout,
+or `LADYBIRD_LINKS_AK` setting. The default `link` feature emits the complete native
+link order. Disable it only when supplying equivalent link instructions yourself.
+Source builds are host-native and require the toolchain described below.
 
 ## Downloads
 
@@ -54,12 +63,12 @@ Source builds are currently host-native only. They need the full native toolchai
 | aarch64-unknown-linux-gnu | tar.gz  | Armv8.2-A, Ubuntu 24.04 build environment |
 | x86_64-pc-windows-msvc    | zip     | x86-64-v2, dynamic MSVC CRT               |
 
-The Linux minimum glibc version has not been independently measured. Windows ARM64 and musl are not covered. All five targets passed native compilation, embedding smoke tests, and archive-loader validation for the initial pinned release.
+The Linux minimum glibc version has not been independently measured. Windows ARM64 and musl are not covered. The migrated archive recipe must pass all five targets before publication.
 
 Every archive includes:
 
-- `lib/`: AK, LibGC, LibCore, LibThreading, LibTextCodec, LibUnicode, mimalloc, zmij, simdutf, and ICU static archives (`.a` or `.lib`).
-- `include/`: generated headers, Ladybird headers and native dependency headers. Fetch matching upstream Rust sources separately.
+- `lib/`: The host callback adapter, AK, LibGC, LibCore, LibThreading, LibTextCodec, LibUnicode, mimalloc, zmij, simdutf, and ICU static archives (`.a` or `.lib`).
+- `include/`: generated headers, Ladybird headers and native dependency headers.
 - `licenses/`: upstream license texts and third-party notices.
 - `manifest.json`: upstream and recipe identities, target, toolchain configuration, archive link order and SHA-256 hashes of packaged files.
 
@@ -67,19 +76,45 @@ A release also contains `release.json` and `SHA256SUMS`. Pin the exact release a
 
 ## Updating upstream
 
-The release workflow (`release.yml`) runs only via `workflow_dispatch` on `main`. Pushes never trigger a native release build or publication. The separate weekly scheduler (`schedule-release.yml`) dispatches the release workflow against Ladybird HEAD every Monday at 02:23 UTC. You can also dispatch it manually from GitHub Actions or with `gh workflow run release.yml --ref main`. Pass `-f revision=<full-sha>` to build an exact upstream commit; an empty revision tracks upstream HEAD. A previously published revision/recipe pair skips native builds and publication, but still checks the lockfile, so a failed pinning job can be retried without rewriting the release. Breaking upstream changes stop the build rather than silently falling back or publishing a partial matrix.
+Update the Ladybird revision in `artifacts.lock.json`, clear its release, recipe and
+target pins, then run:
 
-## Push validation
+```sh
+python3 scripts/build.py --fetch-only
+python3 scripts/vendor.py
+python3 scripts/build.py
+```
 
-Pushes run `validate.yml` only. This workflow runs Python regression tests, verifies the Cargo package using the existing checksum-pinned Linux archive, and checks the crate without automatic native linking. It does not build new native archives, change the pin or version, create releases, or publish to crates.io. The five-platform native build and smoke-test matrix remains in the dispatch-only release workflow.
+`vendor.py` imports only tracked files from the exact Git tree, applies the tracked
+Rust overlay, configures AK to use the supplied native archive, formats the imported
+Rust workspace, and records file checksums. It does not copy checkout edits. Review
+upstream changes and patch conflicts before building. Source preparation derives
+sparse checkout paths from Cargo's workspace members, including newly added members.
 
-## crates.io publishing
+The dispatch-only release workflow builds the recorded engine revision. It never
+advances to upstream HEAD independently of the Rust sources. Archive publication
+still requires all five builds and standalone embedding smoke tests. The weekly
+workflow checks that recorded revision rather than selecting a new engine.
 
-The same release workflow publishes `libjs-sys` to crates.io after the complete native release has been verified and pinned. A new pin increments the crate patch version, synchronizes `Cargo.lock` using Cargo, and commits `Cargo.toml`, `Cargo.lock`, and `artifacts.lock.json` together using `[skip ci]`. Both validation and crate publication use `--locked` to reject stale dependency locks. The version number is excluded from the native recipe identity so publication does not cause another native rebuild.
+## Release order
 
-Retries reuse the pinned commit and version. If the version is already published, the workflow verifies that the published crate has the same native pin and skips the upload. Older runs cannot replace a newer pin or publish a changed native recipe.
+1. Validate source builds, archive loading, standalone smoke tests, and Tuki locally.
+2. Land the engine sources and build recipe in this repository.
+3. Build and publish the complete native archive matrix, then pin its checksums.
+4. Pin Tuki to the resulting reviewed Git commit and run its platform CI before release.
 
-Configure the [crate's trusted publisher](https://crates.io/crates/libjs-sys/settings) for GitHub Actions with owner `tukijs`, repository `libjs-sys`, workflow filename `release.yml`, and environment `crates-io`. Restrict the GitHub environment to the `main` branch. No long-lived crates.io API token is required.
+Automatic crates.io publication is disabled for the integrated engine. Registry
+publication requires separately packaging and versioning the upstream Rust dependency
+closure, including build-time assets that currently live outside individual crate
+roots. Do not run `cargo publish` on this source layout.
+
+## CI setup
+
+Consumers can use `tukijs/libjs-sys/.github/actions/setup` pinned to the same Git
+commit as their Cargo dependency. The action prepares the compiler and native cache.
+When that commit has no published archive for the host, it installs this repository's
+pinned CMake and Ninja versions and selects Cargo source mode. It does not publish
+archives or dispatch releases.
 
 ## Build caching
 
@@ -101,7 +136,7 @@ Install Rust (pinned by rust-toolchain.toml), Python 3.12+, CMake 3.30+, Ninja, 
 python3 scripts/build.py --revision "$(python3 -c 'import json; print(json.load(open("artifacts.lock.json"))["ladybird"])')"
 ```
 
-Build output goes to `target/libjs-native/<target>` (or `$TUKI_LIBJS_NATIVE_DIR/<target>`). Use `scripts/package.py --help` to package and run the smoke test. The release workflow supplies the full recipe identity. The default pins originate in [Tuki's native build recipe](https://github.com/tukijs/tuki/tree/main/tools/libjs).
+Build output goes to `target/libjs-native/<target>` (or `$LIBJS_NATIVE_DIR/<target>`). Use `scripts/package.py --help` to package and run the smoke test. The release workflow supplies the full recipe identity.
 
 ## Support
 
@@ -110,3 +145,16 @@ You can support the maintenance of this repository and its build infrastructure 
 ## License
 
 The build scripts and integration code are [MIT](LICENSE). Ladybird is BSD-2-Clause; the binary archives include libraries and data under their respective licenses. See [third-party notices](THIRD_PARTY_NOTICES.md) and each archive's license directory.
+
+## Rust engine overlays
+
+The archives do not contain `libjs_rust`, its interpreter, or its optimizing JIT.
+The tracked `native/fast-native.patch` is applied during source import, and its result
+is covered by `engine.lock.json`. Consumers use these sources through the crate's
+re-exports. A revision or source snapshot mismatch is a build error.
+
+Tuki's primitive fast native calls extend the Rust native-function registry and
+`CallNative` lowering. They do not change native C++ structures, headers, archive
+contents, link order, or the archive recipe. A snapshot update requires a matching archive manifest even when its native machine
+code is unchanged. A change to a shared native layout or native symbol still requires
+matching rebuilt archives; a Rust source overlay does not bypass that requirement.

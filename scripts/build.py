@@ -2,8 +2,10 @@
 """Fetch a pinned Ladybird revision and compile its native embedding dependencies."""
 
 import argparse
+import fnmatch
 import re
 import hashlib
+import inspect
 import json
 import os
 import platform
@@ -13,10 +15,11 @@ import sys
 import tarfile
 import time
 import urllib.request
+import tomllib
 from pathlib import Path
 
 LADYBIRD_REMOTE = "https://github.com/LadybirdBrowser/ladybird.git"
-LADYBIRD_REVISION = "6a723286c2e4fe07ae6b2029812530e47e8799e7"
+LADYBIRD_REVISION = json.loads((Path(__file__).resolve().parents[1] / "artifacts.lock.json").read_text())["ladybird"]
 LLVM_REMOTE = "https://github.com/llvm/llvm-project.git"
 LLVM_REVISION = "e54169423e7ee5d8b41c2f1b6f7a59000c901ee0"
 ICU_VERSION = "78.3"
@@ -86,6 +89,9 @@ def git_network(directory, *args):
 def checkout(directory, remote, revision, paths):
     """Sparse, shallow checkout of one commit. An existing checkout is verified, not replaced."""
 
+    if directory.is_symlink():
+        raise SystemExit(f"Refusing to modify symlink {directory}")
+
     if (directory / ".git").exists():
         try:
             head = output(["git", "-C", directory, "rev-parse", "HEAD"])
@@ -94,7 +100,10 @@ def checkout(directory, remote, revision, paths):
             head = None
 
         if head == revision:
+            prepare_workspace(directory, revision, paths)
             return
+        if head and output(["git", "-C", directory, "status", "--porcelain"]):
+            raise SystemExit(f"Refusing to replace edited sources in {directory}")
     else:
         directory.mkdir(parents=True, exist_ok=True)
         run(["git", "init", "--quiet", directory])
@@ -115,6 +124,31 @@ def checkout(directory, remote, revision, paths):
 
     if head != revision:
         raise SystemExit(f"{directory} is at {head}, expected {revision}")
+    prepare_workspace(directory, revision, paths)
+
+
+def prepare_workspace(directory, revision, paths):
+    """Materialize Cargo's declared workspace, including members added upstream."""
+    manifest = directory / "Cargo.toml"
+    if not manifest.is_file():
+        return
+
+    workspace = tomllib.loads(manifest.read_text()).get("workspace", {})
+    members = workspace.get("members", [])
+    # Use Git's tree so wildcard members also work before their blobs are present.
+    manifests = output(["git", "-C", directory, "ls-tree", "-r", "--name-only", revision]).splitlines()
+    directories = [name.removesuffix("/Cargo.toml") for name in manifests
+                   if name.endswith("/Cargo.toml")]
+    selected = sorted({
+        path
+        for pattern in members
+        for path in directories
+        if fnmatch.fnmatchcase(path, pattern)
+    })
+    run(["git", "-C", directory, "sparse-checkout", "set", *paths, *selected])
+    missing = [member for member in selected if not (directory / member / "Cargo.toml").is_file()]
+    if missing:
+        raise SystemExit(f"Incomplete Cargo workspace in {directory}: {missing}")
 
 
 def fetch_sources():
@@ -166,7 +200,7 @@ def toolchain(target):
     """Compilers and flags. The CPU baselines match upstream's portable configuration."""
 
     if target == "x86_64-pc-windows-msvc":
-        compiler = os.environ.get("TUKI_LIBJS_CLANG", "clang-cl")
+        compiler = os.environ.get("LIBJS_CLANG", "clang-cl")
         return {"CC": compiler, "CXX": compiler, "CFLAGS": "-march=x86-64-v2", "CXXFLAGS": "-march=x86-64-v2"}
 
     if target.endswith("apple-darwin"):
@@ -176,7 +210,7 @@ def toolchain(target):
         return {"CC": "clang", "CXX": "clang++", "CFLAGS": flags, "CXXFLAGS": flags}
 
     cpu = "-march=armv8.2-a" if target.startswith("aarch64") else "-march=x86-64-v2"
-    compiler = os.environ.get("TUKI_LIBJS_CLANG", "clang")
+    compiler = os.environ.get("LIBJS_CLANG", "clang")
 
     return {
         "CC": compiler,
@@ -307,7 +341,8 @@ def build_native(root, target, tools, icu, jobs):
         f"-DCMAKE_CXX_COMPILER={tools['CXX']}",
         f"-DLADYBIRD_SOURCE_DIR={THIRD_PARTY / 'ladybird'}",
         f"-DLLVM_LIBC_INCLUDE_DIR={THIRD_PARTY / 'llvm-include'}",
-        f"-DTUKI_LADYBIRD_REVISION={LADYBIRD_REVISION}",
+        f"-DLIBJS_LADYBIRD_REVISION={LADYBIRD_REVISION}",
+        f"-DLIBJS_ENGINE_SNAPSHOT={hashlib.sha256((REPOSITORY / 'engine.lock.json').read_bytes()).hexdigest()}",
     ]
 
     if target.endswith("windows-msvc"):
@@ -325,7 +360,7 @@ def build_native(root, target, tools, icu, jobs):
         env=environment,
     )
     run(
-        ["cmake", "--build", build, "--target", "libjs_smoke_support", "LibGC", "LibUnicode", f"-j{jobs}"],
+        ["cmake", "--build", build, "--target", "libjs_host_loop", "LibGC", "LibUnicode", f"-j{jobs}"],
         env=environment,
     )
 
@@ -345,7 +380,7 @@ def rust_toolchain():
 def icu_configuration(config):
     # The installed ICU libraries do not depend on Ladybird or the Rust toolchain.
     return {name: value for name, value in config.items()
-            if name not in {"sources", "ladybird", "rust", "native_recipe"}}
+            if name not in {"sources", "ladybird", "rust", "native_recipe", "engine"}}
 
 
 def configuration(target, tools):
@@ -359,10 +394,13 @@ def configuration(target, tools):
         "version": NATIVE_BUILD_VERSION,
         "target": target,
         "ladybird": LADYBIRD_REVISION,
+        "engine": hashlib.sha256((REPOSITORY / "engine.lock.json").read_bytes()).hexdigest(),
         "llvm": LLVM_REVISION,
         "icu": ICU_VERSION,
         "icu_sha256": ICU_SHA256,
-        "icu_recipe": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "icu_recipe": hashlib.sha256(
+            (inspect.getsource(build_icu) + inspect.getsource(download)).encode()
+        ).hexdigest(),
         "native_recipe": hashlib.sha256(Path(__file__).with_name("run_build.py").read_bytes()).hexdigest(),
         "rust": rust_toolchain(),
         "compiler": output([tools["CXX"], "--version"]).splitlines()[0],
@@ -418,7 +456,7 @@ def main():
 
     fetch_sources()
 
-    root = Path(os.environ.get("TUKI_LIBJS_NATIVE_DIR", REPOSITORY / "target/libjs-native")) / target
+    root = Path(os.environ.get("LIBJS_NATIVE_DIR", REPOSITORY / "target/libjs-native")) / target
     stamp = root / "configuration.json"
 
     inputs = root / "inputs.json"

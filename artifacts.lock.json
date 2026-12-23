@@ -1,28 +1,7 @@
 {
   "schema": 1,
-  "ladybird": "ece61a334b584b8ca866c0ecf6ea20200d6d2023",
-  "release": "libjs-ece61a334b584b8ca866c0ecf6ea20200d6d2023-034287e4f6ff",
-  "recipe": "034287e4f6ffc20ad8cc8c3777565b55cb96f0d855f58e4b59062336fb7a987a",
-  "targets": {
-    "aarch64-apple-darwin": {
-      "filename": "aarch64-apple-darwin.tar.gz",
-      "sha256": "73c04c7b4ed50e619fef91cf9d5f521f2b981216cd7ffc9793689da0026cf6a6"
-    },
-    "aarch64-unknown-linux-gnu": {
-      "filename": "aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "8680566a775a3b8182a9623e0b77f6db84a149c669322148801488fb50e58cab"
-    },
-    "x86_64-apple-darwin": {
-      "filename": "x86_64-apple-darwin.tar.gz",
-      "sha256": "bcc91a520af43222c43380afef4e4425b574c31ce07f5499ce9899cc7113d6df"
-    },
-    "x86_64-pc-windows-msvc": {
-      "filename": "x86_64-pc-windows-msvc.zip",
-      "sha256": "80c3e6c8fd01808075a142fde8561d48ff077865639e57f3a978141bfbf68a2a"
-    },
-    "x86_64-unknown-linux-gnu": {
-      "filename": "x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "3da5dad23a1b5bfcb5b72b128a65123248c607352e1811bddb5dccffaa3171f5"
-    }
-  }
+  "ladybird": "6a723286c2e4fe07ae6b2029812530e47e8799e7",
+  "release": null,
+  "recipe": null,
+  "targets": {}
 }

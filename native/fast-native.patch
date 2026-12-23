@@ -1,0 +1,748 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 445856d..d91579a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2068,6 +2068,7 @@ dependencies = [
+  "flapc",
+  "iced-x86",
+  "libc",
++ "libjs_abi",
+  "libjs_runtime_macros",
+ ]
+ 
+diff --git a/Libraries/LibJS/ABI/src/lib.rs b/Libraries/LibJS/ABI/src/lib.rs
+index 8208823..17326fd 100644
+--- a/Libraries/LibJS/ABI/src/lib.rs
++++ b/Libraries/LibJS/ABI/src/lib.rs
+@@ -169,3 +169,26 @@ pub enum ClassElementKind {
+     Field,
+     StaticInitializer,
+ }
++
++/// Primitive parameters of a leaf native call. Integer fast paths accept only
++/// tagged int32 values; the ordinary native entry handles other JS numbers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FastNativeType {
++    F64,
++    I32,
++    U32,
++    I64,
++    U64,
++    Bool,
++    Void,
++}
++
++/// Immutable metadata copied to the compiler, never a GC pointer. The entry uses
++/// System V on x86-64 and the platform C ABI on AArch64. Wide integer results
++/// are normalized to f64 by the embedder, matching its ordinary boxing path.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FastNativeCall {
++    pub entry: core::num::NonZeroU64,
++    pub arguments: &'static [FastNativeType],
++    pub result: FastNativeType,
++}
+diff --git a/Libraries/LibJS/JIT/Rust/Cargo.toml b/Libraries/LibJS/JIT/Rust/Cargo.toml
+index ff66d51..65e3561 100644
+--- a/Libraries/LibJS/JIT/Rust/Cargo.toml
++++ b/Libraries/LibJS/JIT/Rust/Cargo.toml
+@@ -10,6 +10,7 @@ crate-type = ["rlib"]
+ #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
+ [dependencies]
+ ak = { path = "../../../../AK/Rust" }
++libjs_abi = { path = "../../ABI" }
+ 
+ [build-dependencies]
+ flapc = { path = "../../Flap" }
+diff --git a/Libraries/LibJS/JIT/Rust/src/builder/inlining.rs b/Libraries/LibJS/JIT/Rust/src/builder/inlining.rs
+index f0a88d7..5dc3913 100644
+--- a/Libraries/LibJS/JIT/Rust/src/builder/inlining.rs
++++ b/Libraries/LibJS/JIT/Rust/src/builder/inlining.rs
+@@ -675,7 +675,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
+             unreachable!("calls are generic instructions");
+         };
+         let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+-        if let Some(native) = feedback.native_call.filter(|native| native.entry.is_some()) {
++        if let Some(native) = feedback
++            .native_call
++            .filter(|native| native.entry.is_some() || native.fast.is_some())
++        {
+             // NB: Native calls take the callee, the `this` value and the
+             //     arguments as inputs like direct calls do.
+             let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
+@@ -761,7 +764,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
+             .forwarded
+             .filter(|forwarded| forwarded.forwarding == Forwarding::Call)
+             .and_then(|forwarded| forwarded.native_call)
+-            .filter(|native| native.entry.is_some())
++            .filter(|native| native.entry.is_some() || native.fast.is_some())
+         else {
+             return Ok(None);
+         };
+diff --git a/Libraries/LibJS/JIT/Rust/src/builder/tests.rs b/Libraries/LibJS/JIT/Rust/src/builder/tests.rs
+index eb7563e..25d136b 100644
+--- a/Libraries/LibJS/JIT/Rust/src/builder/tests.rs
++++ b/Libraries/LibJS/JIT/Rust/src/builder/tests.rs
+@@ -1143,6 +1143,7 @@ pub(crate) mod property_access {
+         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+         let entry = |shape: u64, validated: bool| {
+             let target = NativeCallTarget {
++                fast: None,
+                 function: CellId::from_address(0x9000),
+                 realm: CellId::from_address(inlining::REALM),
+                 entry: core::num::NonZeroU64::new(0xb000),
+diff --git a/Libraries/LibJS/JIT/Rust/src/codegen/call.rs b/Libraries/LibJS/JIT/Rust/src/codegen/call.rs
+index a61adb1..693ee06 100644
+--- a/Libraries/LibJS/JIT/Rust/src/codegen/call.rs
++++ b/Libraries/LibJS/JIT/Rust/src/codegen/call.rs
+@@ -1382,17 +1382,27 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
+             );
+         }
+ 
+-        self.emit_native_frame_call(
+-            target,
+-            this_operand,
+-            &argument_operands,
+-            next_pc,
+-            Some(dst),
+-            site.as_ref(),
+-            temps,
+-            Some(slow),
+-            [check, done],
+-        )?;
++        let regular = self.masm.new_label();
++        if let Some(fast) = target.fast {
++            self.emit_fast_native_call(fast, &argument_operands, dst, site.as_ref(), temps, [regular, done])?;
++        }
++        self.masm.bind(regular);
++
++        if target.entry.is_some() {
++            self.emit_native_frame_call(
++                target,
++                this_operand,
++                &argument_operands,
++                next_pc,
++                Some(dst),
++                site.as_ref(),
++                temps,
++                Some(slow),
++                [check, done],
++            )?;
++        } else {
++            self.masm.jump(slow);
++        }
+         self.spare_call_operands = argument_operands;
+ 
+         // The generic call reads its operands from the frame.
+@@ -1415,6 +1425,128 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
+         self.emit_load_call_result(node, dst, site.as_ref())
+     }
+ 
++    /// Guard every argument before changing any input register. A mismatch
++    /// resumes the ordinary native entry, which owns conversion and exceptions.
++    /// A successful leaf call cannot GC or reenter the VM, so it needs no native
++    /// execution context or additional roots.
++    fn emit_fast_native_call(
++        &mut self,
++        fast: libjs_abi::FastNativeCall,
++        arguments: &[CallOperand],
++        dst: Operand,
++        site: Option<&InlinedCallSite>,
++        [input, tag, _]: [Gpr; 3],
++        [regular, done]: [Label; 2],
++    ) -> Result<(), CompileFailure> {
++        use libjs_abi::FastNativeType as T;
++
++        if arguments.len() < fast.arguments.len() {
++            return Ok(());
++        }
++        self.emit_native_stack_check(regular);
++        for (&kind, &argument) in fast.arguments.iter().zip(arguments) {
++            self.load_call_operand(input, argument)?;
++            match kind {
++                T::F64 => {
++                    let number = self.masm.new_label();
++                    self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, tag, number);
++                    self.masm
++                        .branch32_imm(Condition::Equal, tag, i32::from(value::BASE_TAG), number);
++                    self.masm.and32_imm(tag, tag, u32::from(value::BASE_TAG));
++                    self.masm
++                        .branch32_imm(Condition::Equal, tag, i32::from(value::BASE_TAG), regular);
++                    self.masm.bind(number);
++                }
++                T::Bool => self.branch_on_tag(Condition::NotEqual, input, value::BOOLEAN_TAG, tag, regular),
++                T::I32 | T::I64 | T::U32 | T::U64 => {
++                    self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, tag, regular);
++                    if matches!(kind, T::U32 | T::U64) {
++                        self.masm.branch32_imm(Condition::LessThan, input, 0, regular);
++                    }
++                }
++                T::Void => unreachable!("validated fast native argument"),
++            }
++        }
++
++        // Snapshot arguments on the native stack before loading ABI registers:
++        // an argument register may still contain another argument's input.
++        // All failures above leave both the stack and original inputs intact.
++        let stack_bytes = if fast.arguments.len() > 1 {
++            ((fast.arguments.len() * 8 + 15) & !15) as i64
++        } else {
++            0
++        };
++        if stack_bytes != 0 {
++            self.masm.sub64_imm(M::STACK_POINTER, M::STACK_POINTER, stack_bytes);
++            for (index, &argument) in arguments.iter().take(fast.arguments.len()).enumerate() {
++                self.load_call_operand(input, argument)?;
++                self.masm
++                    .store64(&Address::new(M::STACK_POINTER, (index * 8) as i32), input);
++            }
++        }
++        let mut float_index = 0;
++        for (index, &kind) in fast.arguments.iter().enumerate() {
++            if kind == T::F64 {
++                if stack_bytes != 0 {
++                    self.masm
++                        .load64(input, &Address::new(M::STACK_POINTER, (index * 8) as i32));
++                }
++                let output = M::ARGUMENT_FPRS[float_index];
++                float_index += 1;
++                let (int32, boxed) = (self.masm.new_label(), self.masm.new_label());
++                self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, tag, int32);
++                self.masm.move_gpr_to_double(output, input);
++                self.masm.jump(boxed);
++                self.masm.bind(int32);
++                self.masm.convert_int32_to_double(output, input);
++                self.masm.bind(boxed);
++            }
++        }
++        // Integer registers are loaded last so the temporary GPRs used to
++        // unbox doubles cannot overwrite arguments that are already ready.
++        let mut integer_index = 0;
++        for (index, &kind) in fast.arguments.iter().enumerate() {
++            if kind == T::F64 {
++                continue;
++            }
++            let output = M::ARGUMENT_GPRS[integer_index];
++            integer_index += 1;
++            if stack_bytes != 0 {
++                self.masm
++                    .load64(output, &Address::new(M::STACK_POINTER, (index * 8) as i32));
++            } else {
++                self.masm.move64(output, input);
++            }
++            match kind {
++                T::I64 => self.masm.sign_extend32_to_64(output, output),
++                T::Bool => self.masm.and32_imm(output, output, 1),
++                _ => self.masm.move32(output, output),
++            }
++        }
++        self.masm.move_imm64(self.pinned.scratch, fast.entry.get());
++        self.masm.call_register(self.pinned.scratch);
++        if stack_bytes != 0 {
++            self.masm.add64_imm(M::STACK_POINTER, M::STACK_POINTER, stack_bytes);
++        }
++        let result = M::RETURN_GPRS[0];
++        match fast.result {
++            T::F64 => self.box_number(result, M::ARGUMENT_FPRS[0]),
++            T::I32 => self.emit_box_int32(result, result),
++            T::Bool => {
++                self.masm.and32_imm(result, result, 1);
++                self.emit_box_bool(result, result);
++            }
++            T::Void => self.masm.move_imm64(result, value::UNDEFINED),
++            _ => unreachable!("validated fast native result"),
++        }
++        if site.is_none() {
++            let address = self.slot_address(dst.raw())?;
++            self.masm.store64(&address, result);
++        }
++        self.masm.jump(done);
++        Ok(())
++    }
++
+     /// `CallNativeAccessor`: calls the raw native getter or setter that the
+     /// checks before the node established the property has, like
+     /// `CallNative` calls its target, with input 0 as the `this` value and
+diff --git a/Libraries/LibJS/JIT/Rust/src/codegen/tests.rs b/Libraries/LibJS/JIT/Rust/src/codegen/tests.rs
+index ff85b95..90b6931 100644
+--- a/Libraries/LibJS/JIT/Rust/src/codegen/tests.rs
++++ b/Libraries/LibJS/JIT/Rust/src/codegen/tests.rs
+@@ -4848,3 +4848,64 @@ fn aarch64_inlined_calls_disassemble() {
+ 
+ #[cfg(target_arch = "x86_64")]
+ mod lowerings;
++
++#[test]
++fn fast_native_calls_compile_for_both_architectures() {
++    use crate::builder::tests::inlining::call;
++    use crate::snapshot::CallFeedbackSnapshot;
++    use crate::snapshot::NativeCallTarget;
++    use libjs_abi::{FastNativeCall, FastNativeType as T};
++
++    for signature in [
++        &[][..],
++        &[T::F64][..],
++        &[T::I32, T::U32, T::I64, T::U64][..],
++        &[T::F64, T::I32, T::Bool, T::I64][..],
++        &[T::F64, T::F64, T::F64, T::F64][..],
++    ] {
++        for result in [T::F64, T::I32, T::Bool, T::Void] {
++            for regular_entry in [None, core::num::NonZeroU64::new(0x9000)] {
++                let program = assemble(|_| {
++                    vec![
++                        Instruction::Enter,
++                        call(r(5), r(6), c(0), vec![a(0), c(0), c(1), a(0)]),
++                        Instruction::Return { value: r(5) },
++                    ]
++                });
++                let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
++                snapshot.runtime = runtime();
++                let target = NativeCallTarget {
++                    fast: Some(FastNativeCall {
++                        entry: core::num::NonZeroU64::new(0xfa57).unwrap(),
++                        arguments: signature,
++                        result,
++                    }),
++                    function: CellId::from_address(0x5000),
++                    realm: snapshot.runtime.realm,
++                    entry: regular_entry,
++                    direct_getter: None,
++                };
++                snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
++                    target: Some(target.function),
++                    native_call: Some(target),
++                    ..CallFeedbackSnapshot::default()
++                }]);
++                let compile_aarch64 = compile_for::<crate::asm::aarch64::MacroAssembler>(
++                    &snapshot,
++                    &|_| true,
++                    &mut crate::scratch::Scratch::new(),
++                );
++                let compile_x86 = compile_for::<crate::asm::x86_64::MacroAssembler>(
++                    &snapshot,
++                    &|_| true,
++                    &mut crate::scratch::Scratch::new(),
++                );
++                assert!(
++                    compile_aarch64.is_ok(),
++                    "{signature:?} -> {result:?}: {compile_aarch64:?}"
++                );
++                assert!(compile_x86.is_ok(), "{signature:?} -> {result:?}: {compile_x86:?}");
++            }
++        }
++    }
++}
+diff --git a/Libraries/LibJS/JIT/Rust/src/codegen/tests/lowerings.rs b/Libraries/LibJS/JIT/Rust/src/codegen/tests/lowerings.rs
+index d71681b..1a6c001 100644
+--- a/Libraries/LibJS/JIT/Rust/src/codegen/tests/lowerings.rs
++++ b/Libraries/LibJS/JIT/Rust/src/codegen/tests/lowerings.rs
+@@ -3233,6 +3233,7 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
+     fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+     fake.object[10] = implementation.as_ptr() as u64;
+     let target = NativeCallTarget {
++        fast: None,
+         function: CellId::from_address(function.as_ptr() as u64),
+         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
+         entry: core::num::NonZeroU64::new(fake_native_getter as *const () as u64),
+@@ -3333,6 +3334,7 @@ fn put_by_id_calls_native_setters_of_prototypes() {
+     let validity = vec![1u64];
+     let fake = FakeCachedObject::new(&[value::int32(10)]);
+     let target = NativeCallTarget {
++        fast: None,
+         function: CellId::from_address(function.as_ptr() as u64),
+         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
+         entry: core::num::NonZeroU64::new(fake_native_setter as *const () as u64),
+@@ -4853,3 +4855,57 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
+     cache[entry..entry + 3].copy_from_slice(&[short_lhs, short_rhs, remembered]);
+     assert_eq!(concatenate(&cache, short_lhs, short_rhs, true).0, MARKER);
+ }
++
++#[jit_abi]
++extern "C" fn fast_native_mixed(number: f64, integer: i32, flag: bool, wide: i64) -> f64 {
++    number + f64::from(integer) + if flag { wide as f64 } else { 0.0 }
++}
++
++#[test]
++fn fast_native_calls_use_typed_abi_and_fall_back_before_calling() {
++    use crate::builder::tests::inlining::call;
++    use crate::snapshot::{CallFeedbackSnapshot, NativeCallTarget};
++    use libjs_abi::{FastNativeCall, FastNativeType as T};
++
++    let function = low_cell(&[0; 4]);
++    let function_value = object_value(function);
++    let program = assemble(|_| {
++        vec![
++            Instruction::Enter,
++            call(r(5), argument(0), c(0), vec![argument(1), argument(2), c(0), c(1)]),
++            Instruction::Return { value: r(5) },
++        ]
++    });
++    let (snapshot, compiled) = compile_program(&program, |snapshot| {
++        snapshot.executables[0].constants = snapshot.add(&[value::TRUE, value::int32(-7)]);
++        let target = NativeCallTarget {
++            fast: Some(FastNativeCall {
++                entry: core::num::NonZeroU64::new(fast_native_mixed as *const () as u64).unwrap(),
++                arguments: &[T::F64, T::I32, T::Bool, T::I64],
++                result: T::F64,
++            }),
++            function: CellId::from_address(function.as_ptr() as u64),
++            realm: snapshot.runtime.realm,
++            // Exercise the generic fallback used on ABIs without a raw native entry.
++            entry: None,
++            direct_getter: None,
++        };
++        snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
++            target: Some(target.function),
++            native_call: Some(target),
++            ..CallFeedbackSnapshot::default()
++        }]);
++    });
++    for (arguments, expected) in [
++        ([function_value, double(0.5), value::int32(4)], double(-2.5)),
++        ([function_value, value::int32(2), value::int32(4)], value::int32(-1)),
++        ([function_value, double(f64::NAN), value::int32(4)], CANONICAL_NAN),
++        ([function_value, value::NULL, value::int32(4)], MARKER),
++        ([function_value, double(0.5), double(4.5)], MARKER),
++        ([value::NULL, double(0.5), value::int32(4)], MARKER),
++    ] {
++        let (result, machine) = run_compiled_program(&snapshot, &compiled, &arguments, |_| {});
++        assert_eq!(result, returned(expected));
++        assert_eq!(machine.vm[0], machine.frame.as_ptr() as u64);
++    }
++}
+diff --git a/Libraries/LibJS/JIT/Rust/src/snapshot.rs b/Libraries/LibJS/JIT/Rust/src/snapshot.rs
+index 315f7ca..4ffbbef 100644
+--- a/Libraries/LibJS/JIT/Rust/src/snapshot.rs
++++ b/Libraries/LibJS/JIT/Rust/src/snapshot.rs
+@@ -714,6 +714,8 @@ impl FunctionFrameFields {
+ /// `CompiledCode::embedded_cells`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct NativeCallTarget {
++    /// An optional guarded, frame-free primitive entry.
++    pub fast: Option<libjs_abi::FastNativeCall>,
+     pub function: CellId,
+     /// The function's realm, the frame's realm.
+     pub realm: CellId,
+diff --git a/Libraries/LibJS/Rust/src/api.rs b/Libraries/LibJS/Rust/src/api.rs
+index 5b00b68..30a4f56 100644
+--- a/Libraries/LibJS/Rust/src/api.rs
++++ b/Libraries/LibJS/Rust/src/api.rs
+@@ -177,3 +177,6 @@ pub use crate::utf16::{
+ };
+ pub use crate::utilities::js::{error_code_to_string, system_error_string};
+ pub use libgc_api::{Trace, Visitor};
++
++/// Typed leaf-call metadata shared with the optimizing compiler.
++pub use libjs_abi::{FastNativeCall, FastNativeType};
+diff --git a/Libraries/LibJS/Rust/src/interpreter/vm.rs b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+index bea854d..52ae4a2 100644
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -686,6 +686,7 @@ pub struct Vm {
+     /// have no function.
+     native_function_table: RefCell<NativeFunctionTableMemory>,
+     native_function_count: Cell<u32>,
++    fast_native_calls: RefCell<HashMap<u32, libjs_abi::FastNativeCall>>,
+     /// The index of each function in the native function table, by its address and type.
+     native_function_indices: RefCell<HashMap<(usize, u32), u32>>,
+     /// The indexed property dictionaries of the ECMAScript function objects that have one. Those objects have no
+@@ -885,6 +886,7 @@ impl Vm {
+             execution_context_stack_storage: RefCell::new(execution_context_stack_storage),
+             native_function_table: RefCell::new(native_function_table),
+             native_function_count: Cell::new(0),
++            fast_native_calls: RefCell::new(HashMap::new()),
+             native_function_indices: RefCell::new(HashMap::new()),
+             function_indexed_dictionaries: RefCell::default(),
+             roots: RootSet::default(),
+@@ -2560,6 +2562,35 @@ impl Vm {
+         index
+     }
+ 
++    /// Register a primitive leaf entry before exposing its function to JavaScript.
++    ///
++    /// # Safety
++    /// The entry must have exactly the declared native ABI and signature. It must
++    /// implement the same operation as the regular entry, cannot throw, unwind,
++    /// allocate GC cells, reenter JS, or inspect or mutate VM state. Its code and
++    /// signature must outlive the VM. Registration is immutable.
++    pub unsafe fn register_fast_native_call(&self, index: u32, call: libjs_abi::FastNativeCall) {
++        assert!(call.arguments.len() <= 4);
++        assert!(!call.arguments.contains(&libjs_abi::FastNativeType::Void));
++        assert!(matches!(
++            call.result,
++            libjs_abi::FastNativeType::F64
++                | libjs_abi::FastNativeType::I32
++                | libjs_abi::FastNativeType::Bool
++                | libjs_abi::FastNativeType::Void
++        ));
++        let mut entries = self.fast_native_calls.borrow_mut();
++        if let Some(existing) = entries.get(&index) {
++            assert_eq!(*existing, call);
++        } else {
++            entries.insert(index, call);
++        }
++    }
++
++    pub fn fast_native_call(&self, index: u32) -> Option<libjs_abi::FastNativeCall> {
++        self.fast_native_calls.borrow().get(&index).copied()
++    }
++
+     pub fn native_function(&self, index: u32, expected_type: NativeFunctionType) -> RawNativeFunctionPointer {
+         let table = self.native_function_table.borrow();
+         let entry = &table.as_slice()[(index & NATIVE_FUNCTION_TABLE_INDEX_MASK) as usize];
+diff --git a/Libraries/LibJS/Rust/src/jit/snapshot.rs b/Libraries/LibJS/Rust/src/jit/snapshot.rs
+index 22c1285..00ff7ca 100644
+--- a/Libraries/LibJS/Rust/src/jit/snapshot.rs
++++ b/Libraries/LibJS/Rust/src/jit/snapshot.rs
+@@ -394,11 +394,16 @@ fn native_call_target(vm: &Vm, feedback: &CallFeedback) -> Option<(Gc<NativeFunc
+ /// it calls it at, if it can.
+ fn native_function_call_target(vm: &Vm, target: Gc<CellHeader>) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
+     let function = target.downcast::<NativeFunction>()?;
+-    let entry = if let Some(raw) = function.downcast::<RawNativeFunction>() {
+-        if FunctionPrototype::is_call_function(vm, &raw) || FunctionPrototype::is_apply_function(vm, &raw) {
+-            return None;
+-        }
+-        raw.native_function(vm)
++    if let Some(raw) = function.downcast::<RawNativeFunction>()
++        && (FunctionPrototype::is_call_function(vm, &raw) || FunctionPrototype::is_apply_function(vm, &raw))
++    {
++        return None;
++    }
++    let entry = if function.is_raw_native_function() {
++        vm.native_function(
++            function.raw_native_function_index.get(),
++            crate::layout::function_object::NativeFunctionType::RawNativeFunction,
++        )
+     } else {
+         function.capturing_call_entry()
+     };
+@@ -955,6 +960,10 @@ impl SnapshotBuilder<'_> {
+             && let Some((function, entry)) = native_function_call_target(self.vm, target)
+         {
+             snapshot.native_call = Some(NativeCallTarget {
++                fast: function
++                    .is_raw_native_function()
++                    .then(|| self.vm.fast_native_call(function.raw_native_function_index.get()))
++                    .flatten(),
+                 function: self.cell(function),
+                 realm: self.cell(function.realm()),
+                 entry,
+@@ -1271,6 +1280,10 @@ impl SnapshotBuilder<'_> {
+             snapshot.direct_call = Some(self.direct_call_target_snapshot(function, environment, closures));
+         } else if let Some((function, entry)) = native_call_target(self.vm, call) {
+             snapshot.native_call = Some(NativeCallTarget {
++                fast: function
++                    .is_raw_native_function()
++                    .then(|| self.vm.fast_native_call(function.raw_native_function_index.get()))
++                    .flatten(),
+                 function: self.cell(function),
+                 realm: self.cell(function.realm()),
+                 entry,
+@@ -1308,6 +1321,7 @@ impl SnapshotBuilder<'_> {
+                 }
+             });
+         Some(NativeCallTarget {
++            fast: None,
+             function: function_cell,
+             realm: self.cell(native_function.realm()),
+             entry: Some(entry),
+diff --git a/Libraries/LibJS/Rust/src/runtime/map.rs b/Libraries/LibJS/Rust/src/runtime/map.rs
+index 080915e..1514cd1 100644
+--- a/Libraries/LibJS/Rust/src/runtime/map.rs
++++ b/Libraries/LibJS/Rust/src/runtime/map.rs
+@@ -367,7 +367,7 @@ impl<V: StoredValue> Storage<V> {
+ /// A position in the entries of a collection that stays valid while the collection is modified, with the visiting rules
+ /// of the spec's index-based loops: entries added during iteration are visited, removed entries are skipped, and
+ /// entries that were moved by a compaction or cleared are found again by their insertion ID.
+-#[derive(Trace)]
++#[derive(Trace, Clone)]
+ pub(crate) struct Position {
+     /// The position of the current entry in the entries. Only meaningful while generation matches the storage.
+     index: Cell<usize>,
+@@ -569,4 +569,18 @@ impl ConstIterator {
+         let (key, value) = self.position.current(&self.map.storage.borrow());
+         Entry { key, value }
+     }
++
++    /// The entries this iterator has yet to visit, read without advancing it.
++    pub fn remaining_entries(&self) -> Vec<Entry> {
++        let iterator = ConstIterator {
++            map: self.map,
++            position: self.position.clone(),
++        };
++        let mut entries = Vec::new();
++        while !iterator.is_end() {
++            entries.push(iterator.current());
++            iterator.advance();
++        }
++        entries
++    }
+ }
+diff --git a/Libraries/LibJS/Rust/src/runtime/map_iterator.rs b/Libraries/LibJS/Rust/src/runtime/map_iterator.rs
+index 5f60a6c..000f308 100644
+--- a/Libraries/LibJS/Rust/src/runtime/map_iterator.rs
++++ b/Libraries/LibJS/Rust/src/runtime/map_iterator.rs
+@@ -109,6 +109,24 @@ impl MapIterator {
+         Ok(BuiltinIteratorStep::from_done_and_value(done, value))
+     }
+ 
++    /// The values this iterator has yet to produce, read without advancing it or running user code. For an entries
++    /// iterator the keys and values are interleaved and the flag is true.
++    pub fn preview_entries(&self) -> (Vec<Value>, bool) {
++        if self.done.get() {
++            return (Vec::new(), self.iteration_kind == PropertyKind::KeyAndValue);
++        }
++
++        let entries = self.iterator.remaining_entries();
++        match self.iteration_kind {
++            PropertyKind::Key => (entries.iter().map(|entry| entry.key).collect(), false),
++            PropertyKind::Value => (entries.iter().map(|entry| entry.value).collect(), false),
++            PropertyKind::KeyAndValue => {
++                let values = entries.iter().flat_map(|entry| [entry.key, entry.value]).collect();
++                (values, true)
++            }
++        }
++    }
++
+     #[allow(
+         clippy::unnecessary_wraps,
+         reason = "the step of a builtin iterator can throw for other iterators"
+diff --git a/Libraries/LibJS/Rust/src/runtime/native_function.rs b/Libraries/LibJS/Rust/src/runtime/native_function.rs
+index 42450a3..c717623 100644
+--- a/Libraries/LibJS/Rust/src/runtime/native_function.rs
++++ b/Libraries/LibJS/Rust/src/runtime/native_function.rs
+@@ -256,6 +256,30 @@ impl NativeFunction {
+ 
+     /// The entry JIT code can call in an already initialized native frame, if this is a capturing native function.
+     #[cfg(feature = "jit")]
++    /// Install a raw ABI entry without changing this function's class, captures
++    /// or ordinary call behavior. The interpreter's raw-call flag describes the
++    /// entry ABI; all native function classes share the table index in their base.
++    ///
++    /// # Safety
++    /// Both entries must implement this function's ordinary behavior. `fast`
++    /// must satisfy Vm::register_fast_native_call's leaf and ABI contract. Call
++    /// this once, before exposing the function or compiling calls of it.
++    pub unsafe fn install_fast_entry(
++        &self,
++        vm: &Vm,
++        regular: RawNativeFunctionPointer,
++        fast: libjs_abi::FastNativeCall,
++    ) {
++        let index = vm.register_native_function(NativeFunctionTableEntry {
++            function: regular,
++            function_type: NativeFunctionType::RawNativeFunction,
++        });
++        // SAFETY: The caller guarantees identical behavior and a typed leaf ABI.
++        unsafe { vm.register_fast_native_call(index, fast) };
++        self.raw_native_function_index.set(index);
++        self.set_is_raw_native_function();
++    }
++
+     pub(crate) fn capturing_call_entry(&self) -> RawNativeFunctionPointer {
+         self.as_native_function_gc().downcast::<CapturingNativeFunction>()?;
+         crate::raw_native!(|vm| {
+@@ -645,9 +669,15 @@ pub fn call_raw_native_function(function: RawNativeFunctionPointer, vm: &Vm) ->
+ /// as api::raw_native.
+ #[macro_export]
+ macro_rules! raw_native {
+-    ($function:expr) => {{
++    (<$generic:ident: $bound:path> $function:expr) => {
++        $crate::raw_native!(@impl [<$generic: $bound>] [::<$generic>] $function)
++    };
++    ($function:expr) => {
++        $crate::raw_native!(@impl [] [] $function)
++    };
++    (@impl [$($generics:tt)*] [$($arguments:tt)*] $function:expr) => {{
+         #[cfg(not(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows")))]
+-        unsafe extern "C" fn raw_native_thunk(
++        unsafe extern "C" fn raw_native_thunk $($generics)* (
+             vm: *mut core::ffi::c_void,
+         ) -> $crate::layout_forward::RawNativeFunctionResult {
+             // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
+@@ -659,7 +689,7 @@ macro_rules! raw_native {
+             $crate::layout_forward::RawNativeFunctionResult::from_completion(function(vm))
+         }
+         #[cfg(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows"))]
+-        unsafe extern "C" fn raw_native_thunk(
++        unsafe extern "C" fn raw_native_thunk $($generics)* (
+             result: *mut $crate::layout_forward::RawNativeFunctionResult,
+             vm: *mut core::ffi::c_void,
+         ) {
+@@ -676,7 +706,7 @@ macro_rules! raw_native {
+                 ))
+             };
+         }
+-        let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk);
++        let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk $($arguments)*);
+         pointer
+     }};
+ }
+diff --git a/Libraries/LibJS/Rust/src/runtime/set.rs b/Libraries/LibJS/Rust/src/runtime/set.rs
+index b5453a5..7f05ebd 100644
+--- a/Libraries/LibJS/Rust/src/runtime/set.rs
++++ b/Libraries/LibJS/Rust/src/runtime/set.rs
+@@ -149,6 +149,20 @@ impl ConstIterator {
+     pub fn current(&self) -> Value {
+         self.position.current(&self.set.storage.borrow()).0
+     }
++
++    /// The values this iterator has yet to visit, read without advancing it.
++    pub fn remaining_values(&self) -> Vec<Value> {
++        let iterator = ConstIterator {
++            set: self.set,
++            position: self.position.clone(),
++        };
++        let mut values = Vec::new();
++        while !iterator.is_end() {
++            values.push(iterator.current());
++            iterator.advance();
++        }
++        values
++    }
+ }
+ 
+ // 24.2.1.1 Set Records, https://tc39.es/ecma262/#sec-set-records
+diff --git a/Libraries/LibJS/Rust/src/runtime/set_iterator.rs b/Libraries/LibJS/Rust/src/runtime/set_iterator.rs
+index 7ee74ee..b696837 100644
+--- a/Libraries/LibJS/Rust/src/runtime/set_iterator.rs
++++ b/Libraries/LibJS/Rust/src/runtime/set_iterator.rs
+@@ -106,6 +106,21 @@ impl SetIterator {
+         Ok(BuiltinIteratorStep::from_done_and_value(done, value))
+     }
+ 
++    /// The values this iterator has yet to produce, read without advancing it or running user code. For an entries
++    /// iterator every value appears twice, as the [value, value] pairs it yields, and the flag is true.
++    pub fn preview_entries(&self) -> (Vec<Value>, bool) {
++        let is_key_value = self.iteration_kind == PropertyKind::KeyAndValue;
++        if self.done.get() {
++            return (Vec::new(), is_key_value);
++        }
++
++        let values = self.iterator.remaining_values();
++        if !is_key_value {
++            return (values, false);
++        }
++        (values.iter().flat_map(|value| [*value, *value]).collect(), true)
++    }
++
+     #[allow(
+         clippy::unnecessary_wraps,
+         reason = "the step of a builtin iterator can throw for other iterators"
+diff --git a/Libraries/LibJS/Rust/src/runtime/synthetic_module.rs b/Libraries/LibJS/Rust/src/runtime/synthetic_module.rs
+index cd15196..fc0f23c 100644
+--- a/Libraries/LibJS/Rust/src/runtime/synthetic_module.rs
++++ b/Libraries/LibJS/Rust/src/runtime/synthetic_module.rs
+@@ -217,6 +217,13 @@ impl SyntheticModule {
+     // 16.2.1.8.4.4 Link ( ), https://tc39.es/ecma262/#sec-smr-Link
+     #[allow(clippy::unnecessary_wraps, reason = "the method's type lets other modules throw")]
+     fn link(&self, vm: &Vm) -> ThrowCompletionOr<()> {
++        // NOTE: Every graph that reaches this module links it again. Modules linked
++        //       earlier may already have resolved their imports against the current
++        //       environment, so replacing it would leave them reading undefined.
++        if self.environment().is_some() {
++            return Ok(());
++        }
++
+         // 1. Let realm be module.[[Realm]].
+         let realm = self.realm();
+ 
