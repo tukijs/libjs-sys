@@ -303,12 +303,15 @@ jobs:
             python3 scripts/crate_release.py bump
             cargo metadata --format-version 1 > /dev/null
             cargo metadata --locked --format-version 1 > /dev/null
+            cargo metadata --manifest-path smoke/Cargo.toml --format-version 1 > /dev/null
+            cargo metadata --locked --manifest-path smoke/Cargo.toml --format-version 1 > /dev/null
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add -- artifacts.lock.json Cargo.toml Cargo.lock
+            git add -- artifacts.lock.json Cargo.toml Cargo.lock smoke/Cargo.lock
             git commit -m "chore: pin $TAG and bump crate version [skip ci]"
             git push origin HEAD:refs/heads/main
           fi
           cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --locked --manifest-path smoke/Cargo.toml --format-version 1 > /dev/null
           # On retries, reuse the exact already-pinned commit and version.
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
