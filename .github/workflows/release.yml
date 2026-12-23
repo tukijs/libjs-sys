@@ -300,57 +300,15 @@ jobs:
             exit 0
           fi
           if ! git diff --quiet -- artifacts.lock.json; then
-            python3 scripts/crates.py prepare --bump
+            python3 scripts/crate_release.py bump
             cargo metadata --format-version 1 > /dev/null
             cargo metadata --locked --format-version 1 > /dev/null
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add -- artifacts.lock.json crates.lock.json Cargo.toml Cargo.lock
+            git add -- artifacts.lock.json Cargo.toml Cargo.lock
             git commit -m "chore: pin $TAG and bump crate version [skip ci]"
             git push origin HEAD:refs/heads/main
-          else
-            python3 scripts/crates.py prepare --bump
-            if ! git diff --quiet -- crates.lock.json Cargo.toml Cargo.lock; then
-              cargo metadata --format-version 1 > /dev/null
-              cargo metadata --locked --format-version 1 > /dev/null
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-              git add -- crates.lock.json Cargo.toml Cargo.lock
-              git commit -m "chore: bump crate versions for crates.io publication [skip ci]"
-              git push origin HEAD:refs/heads/main
-            fi
           fi
           cargo metadata --locked --format-version 1 > /dev/null
           # On retries, reuse the exact already-pinned commit and version.
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-  publish_crate:
-    needs: pin
-    if: needs.pin.outputs.commit != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    environment: crates-io
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      # Initial publication of new crates cannot use Trusted Publishing.
-      # Set this secret only for that bootstrap, then remove it.
-      BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.pin.outputs.commit }}
-          persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.98.0 --profile minimal
-      - name: Resolve workspace publication order
-        run: python3 scripts/crates.py order
-      - name: Authenticate with crates.io Trusted Publishing
-        id: auth
-        if: env.BOOTSTRAP_TOKEN == ''
-        uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish the workspace to crates.io
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ env.BOOTSTRAP_TOKEN || steps.auth.outputs.token }}
-        run: python3 scripts/crates.py publish
