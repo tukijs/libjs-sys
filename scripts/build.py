@@ -201,7 +201,18 @@ def toolchain(target):
 
     if target == "x86_64-pc-windows-msvc":
         compiler = os.environ.get("LIBJS_CLANG", "clang-cl")
-        return {"CC": compiler, "CXX": compiler, "CFLAGS": "-march=x86-64-v2", "CXXFLAGS": "-march=x86-64-v2"}
+        # Git for Windows ships a Unix link.exe that cannot link MSVC objects.
+        # Put the actual MSVC tools first for both host build scripts and target crates.
+        tools_dir = os.environ.get("VCToolsInstallDir")
+        linker = Path(tools_dir) / "bin" / "Hostx64" / "x64" / "link.exe" if tools_dir else None
+        if linker is None or not linker.is_file():
+            raise SystemExit("MSVC linker not found; initialize the x64 Visual Studio developer environment")
+        return {
+            "CC": compiler, "CXX": compiler,
+            "CFLAGS": "-march=x86-64-v2", "CXXFLAGS": "-march=x86-64-v2",
+            "PATH": str(linker.parent) + os.pathsep + os.environ.get("PATH", ""),
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(linker),
+        }
 
     if target.endswith("apple-darwin"):
         cpu = "-mcpu=apple-m1" if target.startswith("aarch64") else "-march=x86-64-v2"
