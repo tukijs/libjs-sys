@@ -1,2 +1,6 @@
 # Unified diffs contain significant space-only context lines.
 *.patch -whitespace
+# Snapshot checksums cover the exact upstream bytes on every platform.
+/vendor/** -text
+/engine.lock.json -text
+/native/fast-native.patch -text
