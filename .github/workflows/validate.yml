@@ -46,3 +46,5 @@ jobs:
         run: cargo run --locked --release --manifest-path smoke/Cargo.toml
       - name: Check without automatic native linking
         run: cargo check --locked --no-default-features
+      - name: Package and compile crates independently of the checkout
+        run: python3 scripts/crates.py verify-packaged

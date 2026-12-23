@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "ladybird": "6a723286c2e4fe07ae6b2029812530e47e8799e7",
+  "crates": {
+    "libjs-sys": {
+      "version": "0.1.3",
+      "source": "6857679ae41f85b1fdc136539f2219571a2f7d8ffe757275864c25383c1437db"
+    },
+    "libjs-sys-ak": {
+      "version": "0.1.0",
+      "source": "f152c57b250e8d63247fafbfd98047abe56ef56f168c93cbf6f349ea9f2ca0b0"
+    },
+    "libjs-sys-allocator": {
+      "version": "0.1.0",
+      "source": "38b4f4a61ca010aea589b79db1dfea924a45dcfc4ed6162fe479077154132a20"
+    },
+    "libjs-sys-build-support": {
+      "version": "0.1.0",
+      "source": "763d08af24bbe5d60965302476f26898d3460f362d270b93ea46f5d07ce3a827"
+    },
+    "libjs-sys-flapc": {
+      "version": "0.1.0",
+      "source": "b82382e4239bedd21cc55f41e79284351388d9d0d3b20deec152d4b4bd9d8b63"
+    },
+    "libjs-sys-libcompress": {
+      "version": "0.1.0",
+      "source": "aeaee58e842477eff0e8ff790135fe53d835e0c96b91d7271b0bce7c8106ca61"
+    },
+    "libjs-sys-libcore": {
+      "version": "0.1.0",
+      "source": "6d3164dcbc7051ecad45b9f6d43ae531d70f4279ba15772a454b4c986c784f85"
+    },
+    "libjs-sys-libgc": {
+      "version": "0.1.0",
+      "source": "746518c2975141a2942069560584dfbc7c146390764784608678f475007df0a2"
+    },
+    "libjs-sys-libgc-api": {
+      "version": "0.1.0",
+      "source": "b149d8c1681dd88a750147184d482585fd001dd53b909e62c7fe5319e6f110fe"
+    },
+    "libjs-sys-libgc-api-macros": {
+      "version": "0.1.0",
+      "source": "41ddef7fb595f80bbe7312733791e8302bbf68fe9224d248db89af2945295430"
+    },
+    "libjs-sys-abi": {
+      "version": "0.1.0",
+      "source": "8317dd9028fa9d3672e2eeb47101d57a9fe8c9d8283334ca6e7b44d4b404e137"
+    },
+    "libjs-sys-jit": {
+      "version": "0.1.0",
+      "source": "70762d088c3a981cbbf3b59e4196fd30a11cfe7e952147b0d5df35a377ef9c03"
+    },
+    "libjs-sys-parser": {
+      "version": "0.1.0",
+      "source": "ba46e9464a11723c4400836ac39d2accb0285dbb95848d56423ba50e723db053"
+    },
+    "libjs-sys-engine": {
+      "version": "0.1.0",
+      "source": "c272a35056412cd5bf41c759366c505d3d44ab953d725151ef358432552b5741"
+    },
+    "libjs-sys-runtime-macros": {
+      "version": "0.1.0",
+      "source": "8d55963f0d57576a7ea8bd5b2f40365dfc97da2a530cd1fd0816e1e7a9f10de7"
+    },
+    "libjs-sys-regex-compiler": {
+      "version": "0.1.0",
+      "source": "b5838be16979e7485ba89dce172ad66d2a72b75a4e71a3d5fe6aea92b2ff628b"
+    },
+    "libjs-sys-regex": {
+      "version": "0.1.0",
+      "source": "accc3aabb188060e79f9779d7f52b09bc01ea87d4ca896c45d81884f6574ff39"
+    },
+    "libjs-sys-textcodec": {
+      "version": "0.1.0",
+      "source": "4e80c40df13b27bd2f4174998cc68eee12031c2e21e976f088f7a66c762e277a"
+    },
+    "libjs-sys-unicode": {
+      "version": "0.1.0",
+      "source": "d33c25214d587bff5ed934f9cbb45043d0985b519f65a6c0d2b462395a248b41"
+    },
+    "libjs-sys-wasm": {
+      "version": "0.1.0",
+      "source": "d8faf63e32f79d49b252640d51fd419c9afda0e4143deefe80275bb5545c7623"
+    },
+    "libjs-sys-wasm-jit": {
+      "version": "0.1.0",
+      "source": "3ad6d5d6258f9b57c749b55f7d580f1355dc36cf7d62686c04fa8f586545b2d3"
+    },
+    "libjs-sys-wasm-module": {
+      "version": "0.1.0",
+      "source": "34bc8dad9b2bdb70074bef35cb223621ce245717b44d8322579a3b5608c2ca2f"
+    }
+  }
+}

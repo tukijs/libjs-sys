@@ -11,17 +11,21 @@ those callbacks with Tokio.
 
 ## Installation
 
-During development, use the repository directly:
+```sh
+cargo add libjs-sys
+```
+
+That is the primary installation method. The published crate depends on namespaced
+Ladybird engine crates from the same source snapshot and downloads the matching native
+archive for the target.
+
+Git consumers can still pin a reviewed commit after its matching native release is
+available. During development, a path dependency on this repository also works:
 
 ```toml
 [dependencies]
 libjs-sys = { path = "../libjs-sys" }
 ```
-
-Git consumers can pin a reviewed commit after its matching native release is available.
-The vendored upstream Rust crates currently use path dependencies and cannot be uploaded
-as part of a single crates.io package. The previously published dependency-only crate
-remains available, but it does not expose this integrated engine API.
 
 Use `libjs_sys::libjs_rust::api` for engine embedding. The `ak`, `libgc_rust`,
 `libtextcodec_rust`, `libunicode_rust`, and regex crates are re-exported from the same
@@ -101,12 +105,18 @@ workflow checks that recorded revision rather than selecting a new engine.
 1. Validate source builds, archive loading, standalone smoke tests, and Tuki locally.
 2. Land the engine sources and build recipe in this repository.
 3. Build and publish the complete native archive matrix, then pin its checksums.
-4. Pin Tuki to the resulting reviewed Git commit and run its platform CI before release.
+4. The same workflow dispatch publishes the staged Cargo workspace to crates.io.
+   Dependencies are published before dependents, `libjs-sys` is published last, and
+   versions that already exist are skipped so a failed run can be retried without
+   bumping versions. New crates need a one-time `CARGO_REGISTRY_TOKEN` secret.
+   Later releases use OIDC Trusted Publishing.
+5. Consumers can then run `cargo add libjs-sys`. Pin Tuki to the published crate
+   version after that release is available.
 
-Automatic crates.io publication is disabled for the integrated engine. Registry
-publication requires separately packaging and versioning the upstream Rust dependency
-closure, including build-time assets that currently live outside individual crate
-roots. Do not run `cargo publish` on this source layout.
+Do not run `cargo publish` on the repository checkout. Publication uses
+`scripts/crates.py`, which stages the distributable workspace, resolves order from
+that workspace graph, waits for each published crate to appear on crates.io, and
+publishes only versions that are not already on the registry.
 
 ## CI setup
 

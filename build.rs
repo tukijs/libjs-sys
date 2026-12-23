@@ -507,17 +507,30 @@ fn run() -> Result<()> {
         return error("engine sources and native archive pin use different Ladybird revisions");
     }
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    for (name, expected) in engine["files"]
-        .as_object()
-        .ok_or("missing engine file hashes")?
-    {
-        let path = root.join("vendor/ladybird").join(safe_path(name)?);
-        println!("cargo:rerun-if-changed={}", path.display());
-        if hash(&path)? != expected.as_str().ok_or("invalid engine file hash")? {
-            return error(format!(
-                "engine source checksum mismatch: {name}; run scripts/vendor.py"
-            ));
+    let vendor = root.join("vendor/ladybird");
+    if vendor.is_dir() {
+        for (name, expected) in engine["files"]
+            .as_object()
+            .ok_or("missing engine file hashes")?
+        {
+            let path = vendor.join(safe_path(name)?);
+            println!("cargo:rerun-if-changed={}", path.display());
+            if hash(&path)? != expected.as_str().ok_or("invalid engine file hash")? {
+                return error(format!(
+                    "engine source checksum mismatch: {name}; run scripts/vendor.py"
+                ));
+            }
         }
+    } else {
+        // Published crates.io packages compile the namespaced engine crates instead of
+        // the vendored checkout. crates.lock.json records that matching snapshot.
+        let crates: serde_json::Value = serde_json::from_str(include_str!("crates.lock.json"))?;
+        if crates["ladybird"].as_str() != Some(&pin.ladybird) {
+            return error(
+                "published engine crates and native archive pin use different Ladybird revisions",
+            );
+        }
+        println!("cargo:rerun-if-changed=crates.lock.json");
     }
     println!("cargo:rerun-if-changed=engine.lock.json");
     let target = env::var("TARGET")?;
