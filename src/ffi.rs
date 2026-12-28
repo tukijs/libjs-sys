@@ -51,6 +51,8 @@ unsafe extern "C" {
 }
 
 /// Receives borrowed UTF-8 diagnostic JSON on the owning VM thread.
+/// Graph nodes include collector-reported edges, cell allocation bytes, reported
+/// external bytes, and CellKind. Addresses identify cells only within the capture.
 pub type HeapJsonSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
 unsafe extern "C" {

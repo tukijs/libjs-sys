@@ -188,6 +188,10 @@ continuation and skip unrelated tasks.
 
 The native `tuki_heap_census()` and `tuki_heap_graph()` functions send borrowed UTF-8
 JSON to a synchronous sink on the owning thread. The census reports real allocator
-counts and sizes. The graph reports references and roots, but no per-node sizes,
-allocation stacks, or Firefox CoreDump snapshot serialization. Graph addresses are
-identifiers for that diagnostic capture, not live VM handles.
+counts and sizes. Each graph node includes references, root descriptions,
+`cell_size` from its allocation block descriptor, `external_size` from its type's
+memory callback, and `cell_kind`. Metadata is read immediately after the stabilized
+collector walk, without allocating VM cells or collecting again. Allocation stacks
+and edge property names are unavailable. Snapshot serialization belongs to the
+consumer. Graph addresses identify cells only within that diagnostic capture and
+must never become live VM handles.

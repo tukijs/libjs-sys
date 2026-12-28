@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 libjs-sys = { path = ".." }
+serde_json = "1"
 
 [profile.release.package.flapc]
 opt-level = 3

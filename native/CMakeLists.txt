@@ -102,6 +102,7 @@ foreach(library IN ITEMS
 endforeach()
 
 add_library(libjs_host_loop STATIC host_loop.cpp)
+target_include_directories(libjs_host_loop PRIVATE "${CMAKE_BINARY_DIR}/Libraries/LibGC")
 target_link_libraries(libjs_host_loop PRIVATE LibCore LibGC)
 target_compile_definitions(libjs_host_loop PRIVATE
     LIBJS_ENGINE_REVISION="${LIBJS_LADYBIRD_REVISION}"

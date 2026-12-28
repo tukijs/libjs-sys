@@ -720,6 +720,7 @@ name = "libjs-build-smoke"
 version = "0.0.0"
 dependencies = [
  "libjs-sys",
+ "serde_json",
 ]
 
 [[package]]
