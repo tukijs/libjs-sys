@@ -12,7 +12,9 @@
 pub use libgc_api::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
 
 pub use crate::ast::{FunctionKind, ProgramType};
-pub use crate::breakpoint_positions::breakpoint_positions_for_source;
+pub use crate::breakpoint_positions::{
+    breakpoint_entry_positions_for_source, breakpoint_positions_for_source,
+};
 pub use crate::bytecode::property_access::Strict;
 pub use crate::console::{
     Console, ConsoleClient, ConsoleClientMethods, Group as ConsoleGroup,

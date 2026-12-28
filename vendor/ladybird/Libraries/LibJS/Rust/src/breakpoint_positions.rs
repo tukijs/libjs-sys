@@ -30,6 +30,26 @@ pub fn breakpoint_positions_for_source(
     program_type: ProgramType,
     initial_line_number: usize,
 ) -> Vec<BreakpointPosition> {
+    positions_for_source(source, program_type, initial_line_number, false)
+}
+
+/// The first emitted position on each line of each executable. Line breakpoints use these
+/// positions so that an initializer is stopped before its calls, rather than at the later
+/// store whose source column names the declared variable.
+pub fn breakpoint_entry_positions_for_source(
+    source: &ak::Utf16String,
+    program_type: ProgramType,
+    initial_line_number: usize,
+) -> Vec<BreakpointPosition> {
+    positions_for_source(source, program_type, initial_line_number, true)
+}
+
+fn positions_for_source(
+    source: &ak::Utf16String,
+    program_type: ProgramType,
+    initial_line_number: usize,
+    line_entries: bool,
+) -> Vec<BreakpointPosition> {
     let parsed = parse(source, program_type, initial_line_number);
     if parsed.has_errors() {
         return Vec::new();
@@ -39,16 +59,16 @@ pub fn breakpoint_positions_for_source(
     match program_type {
         ProgramType::Script => {
             let script = compiled.into_script();
-            add_positions_of_executable(&script.executable, &mut positions);
+            add_positions_of_executable(&script.executable, &mut positions, line_entries);
             for function in &script.declarations.functions_to_initialize {
-                add_positions_of_function(function, &mut positions);
+                add_positions_of_function(function, &mut positions, line_entries);
             }
         }
         ProgramType::Module => {
             let module = compiled.into_module();
-            add_positions_of_executable(&module.executable, &mut positions);
+            add_positions_of_executable(&module.executable, &mut positions, line_entries);
             for function in &module.declarations.functions_to_initialize {
-                add_positions_of_payload(&function.payload, &mut positions);
+                add_positions_of_payload(&function.payload, &mut positions, line_entries);
             }
         }
     }
@@ -60,9 +80,11 @@ pub fn breakpoint_positions_for_source(
 fn add_positions_of_executable(
     executable: &ExecutableData,
     positions: &mut Vec<BreakpointPosition>,
+    line_entries: bool,
 ) {
+    let mut seen_lines = std::collections::HashSet::new();
     for entry in executable.source_positions() {
-        if entry.line != 0 {
+        if entry.line != 0 && (!line_entries || seen_lines.insert(entry.line)) {
             positions.push(BreakpointPosition {
                 line: entry.line,
                 column: entry.column,
@@ -70,25 +92,30 @@ fn add_positions_of_executable(
         }
     }
     for function in &executable.shared_function_data {
-        add_positions_of_function(function, positions);
+        add_positions_of_function(function, positions, line_entries);
     }
 }
 
 fn add_positions_of_function(
     function: &PendingSharedFunctionData,
     positions: &mut Vec<BreakpointPosition>,
+    line_entries: bool,
 ) {
     if let Some(precompiled) = &function.precompiled_function {
-        add_positions_of_executable(&precompiled.executable, positions);
+        add_positions_of_executable(&precompiled.executable, positions, line_entries);
     } else {
-        add_positions_of_payload(&function.description.payload, positions);
+        add_positions_of_payload(&function.description.payload, positions, line_entries);
     }
 }
 
-fn add_positions_of_payload(payload: &FunctionPayload, positions: &mut Vec<BreakpointPosition>) {
+fn add_positions_of_payload(
+    payload: &FunctionPayload,
+    positions: &mut Vec<BreakpointPosition>,
+    line_entries: bool,
+) {
     if let Ok(compiled) =
         compile_function(payload, false, stack_limit_for_budget(DEFAULT_STACK_BUDGET))
     {
-        add_positions_of_executable(&compiled.executable, positions);
+        add_positions_of_executable(&compiled.executable, positions, line_entries);
     }
 }

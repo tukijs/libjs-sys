@@ -321,3 +321,27 @@ void tuki_heap_statistics(GCHeap* raw, TukiHeapStatistics* out)
     *out = statistics;
 }
 }
+
+// Diagnostic JSON is borrowed only for the duration of the sink call. The embedder
+// copies it before returning. No heap addresses may be used as live object handles.
+extern "C" {
+using TukiHeapJsonSink = void (*)(void*, char const*, size_t);
+void tuki_heap_census(GCHeap*, void*, TukiHeapJsonSink);
+void tuki_heap_graph(GCHeap*, void*, TukiHeapJsonSink);
+
+void tuki_heap_census(GCHeap* raw, void* context, TukiHeapJsonSink sink)
+{
+    auto& heap = *reinterpret_cast<GC::Heap*>(raw);
+    VERIFY(heap.is_on_owner_thread());
+    auto json = heap.census().serialized();
+    sink(context, json.bytes_as_string_view().characters_without_null_termination(), json.bytes_as_string_view().length());
+}
+
+void tuki_heap_graph(GCHeap* raw, void* context, TukiHeapJsonSink sink)
+{
+    auto& heap = *reinterpret_cast<GC::Heap*>(raw);
+    VERIFY(heap.is_on_owner_thread());
+    auto json = heap.dump_graph().serialized();
+    sink(context, json.bytes_as_string_view().characters_without_null_termination(), json.bytes_as_string_view().length());
+}
+}

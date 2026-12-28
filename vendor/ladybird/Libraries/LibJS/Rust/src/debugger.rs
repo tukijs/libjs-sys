@@ -119,11 +119,15 @@ struct BindingLocation {
 struct StepState {
     mode: ResumeMode,
     frame_id: u64,
+    waiting_for_await: Cell<bool>,
     source_range: Option<SourceRange>,
 }
 
 pub struct Debugger {
     pause_callback: RefCell<Option<PauseCallback>>,
+    host_poll: RefCell<Option<Rc<dyn Fn(&Vm)>>>,
+    source_callback: RefCell<Option<Rc<dyn Fn(&Vm, Rc<SourceCode>)>>>,
+    polling_host: Cell<bool>,
     /// The embedder's cell that its pause callback passes back to it, which the debugger keeps alive.
     pause_callback_context: ForeignCellSlot,
     /// GC::WeakHashSet<Executable>, by the identity of each executable, which moves do not change. The VM forgets the
@@ -176,6 +180,9 @@ impl Debugger {
     pub fn new() -> Self {
         Self {
             pause_callback: RefCell::new(None),
+            host_poll: RefCell::new(None),
+            source_callback: RefCell::new(None),
+            polling_host: Cell::new(false),
             pause_callback_context: ForeignCellSlot::empty(),
             executables: RefCell::new(ExecutableSet::default()),
             breakpoints: RefCell::new(Vec::new()),
@@ -195,7 +202,28 @@ impl Debugger {
         *self.pause_callback.borrow_mut() = Some(Rc::new(callback));
     }
 
-    /// Leaves pauses unreported, as the debugger does before a callback is set.
+    /// Service host commands at a debugger dispatch boundary on the VM thread. The callback
+    /// must not disable debugging. Recursive dispatch during evaluation does not call it again.
+    pub fn set_host_poll_callback(&self, callback: impl Fn(&Vm) + 'static) {
+        *self.host_poll.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    pub fn poll_host(&self, vm: &Vm) {
+        if self.is_paused.get() || self.polling_host.replace(true) {
+            return;
+        }
+        let _guard = ScopeGuard::new(|| self.polling_host.set(false));
+        if let Some(callback) = self.host_poll.borrow().clone() {
+            callback(vm);
+        }
+    }
+
+    /// Report sources when an executable first enters debugger dispatch. The callback receives
+    /// a reference-counted source, not an unrooted GC cell, and may not execute JavaScript.
+    pub fn set_source_callback(&self, callback: impl Fn(&Vm, Rc<SourceCode>) + 'static) {
+        *self.source_callback.borrow_mut() = Some(Rc::new(callback));
+    }
+
     pub fn clear_pause_callback(&self) {
         *self.pause_callback.borrow_mut() = None;
     }
@@ -215,7 +243,7 @@ impl Debugger {
     ) -> bool {
         // The pause callback is free to evaluate JavaScript, which may pause again. Only the outermost
         // pause is reported; nested ones are ignored so that the callback can't deadlock against itself.
-        if self.is_paused.get() {
+        if self.is_paused.get() || self.polling_host.get() {
             return false;
         }
 
@@ -286,6 +314,7 @@ impl Debugger {
             *self.step_state.borrow_mut() = Some(StepState {
                 mode,
                 frame_id,
+                waiting_for_await: Cell::new(false),
                 source_range: self.paused_source_range.borrow().clone(),
             });
         }
@@ -540,6 +569,12 @@ impl Debugger {
         }
 
         let current_frame_id = vm.running_execution_context_ref().frame_id.get();
+        if state.waiting_for_await.get() {
+            if current_frame_id != state.frame_id {
+                return false;
+            }
+            state.waiting_for_await.set(false);
+        }
 
         let mut start_context_is_active = false;
         vm.for_each_execution_context_top_to_bottom(|context| {
@@ -611,8 +646,22 @@ impl Debugger {
         }
     }
 
+    pub fn will_await(&self, context: &ExecutionContext) {
+        if let Some(state) = self.step_state.borrow().as_ref()
+            && state.frame_id == context.frame_id.get()
+        {
+            state.waiting_for_await.set(true);
+        }
+    }
+
     pub fn did_finish_bytecode_execution(&self) {
-        *self.step_state.borrow_mut() = None;
+        let mut step_state = self.step_state.borrow_mut();
+        if !step_state
+            .as_ref()
+            .is_some_and(|state| state.waiting_for_await.get())
+        {
+            *step_state = None;
+        }
         self.last_paused_exception.set(None);
     }
 
@@ -626,7 +675,7 @@ impl Debugger {
         line: u32,
         column: Option<u32>,
     ) -> Result<BreakpointID, &'static str> {
-        self.add_breakpoint_impl(None, filename, line, column)
+        self.add_breakpoint_impl(None, filename, line, column, false)
     }
 
     pub fn add_breakpoint_for_source_code(
@@ -641,6 +690,36 @@ impl Debugger {
             Utf16View::of_string(&filename),
             line,
             column,
+            false,
+        )
+    }
+
+    /// Install a position resolved by breakpoint_positions_for_source without temporarily
+    /// sliding it into an outer executable while its inner function is still compiled lazily.
+    pub fn add_breakpoint_at_position(
+        &self,
+        filename: Utf16View<'_>,
+        line: u32,
+        column: u32,
+    ) -> Result<BreakpointID, &'static str> {
+        self.add_breakpoint_impl(None, filename, line, Some(column), true)
+    }
+
+    /// A resolved position in one source, including an eval that shares a filename
+    /// with other evaluations.
+    pub fn add_breakpoint_at_source_position(
+        &self,
+        source_code: Rc<SourceCode>,
+        line: u32,
+        column: u32,
+    ) -> Result<BreakpointID, &'static str> {
+        let filename = source_code.filename().clone();
+        self.add_breakpoint_impl(
+            Some(source_code),
+            Utf16View::of_string(&filename),
+            line,
+            Some(column),
+            true,
         )
     }
 
@@ -650,6 +729,7 @@ impl Debugger {
         filename: Utf16View<'_>,
         line: u32,
         column: Option<u32>,
+        exact_position: bool,
     ) -> Result<BreakpointID, &'static str> {
         if line == 0 {
             return Err("Breakpoint line must be greater than zero");
@@ -660,6 +740,7 @@ impl Debugger {
                 && Utf16View::of_string(&breakpoint.filename) == filename
                 && breakpoint.line == line
                 && breakpoint.column == column
+                && breakpoint.exact_position == exact_position
             {
                 return Ok(breakpoint.id);
             }
@@ -675,6 +756,7 @@ impl Debugger {
             filename: filename.to_utf16_string(),
             line,
             column,
+            exact_position,
         };
         self.next_breakpoint_id.set(breakpoint.id + 1);
         self.breakpoints.borrow_mut().push(breakpoint.clone());
@@ -711,9 +793,15 @@ impl Debugger {
             .any(|executable| executable.has_debugger_breakpoint(breakpoint_id))
     }
 
-    pub fn register_executable(&self, executable: Gc<Executable>) {
+    pub fn register_executable(&self, vm: &Vm, executable: Gc<Executable>) {
         if !self.executables.borrow_mut().insert(executable) {
             return;
+        }
+        if let (Some(callback), Some(source)) = (
+            self.source_callback.borrow().clone(),
+            executable.source_code(),
+        ) {
+            callback(vm, source.clone());
         }
         for breakpoint in self.breakpoints.borrow().iter() {
             self.resolve_breakpoint_in_executable(breakpoint, &executable);
@@ -902,6 +990,11 @@ fn breakpoint_candidate_for_executable(
 
     let mut matching_entry: Option<SourceMapEntry> = None;
     for entry in executable.source_positions() {
+        if breakpoint.exact_position
+            && (entry.line != breakpoint.line || Some(entry.column) != breakpoint.column)
+        {
+            continue;
+        }
         if entry.line == 0 || entry.line < breakpoint.line {
             continue;
         }

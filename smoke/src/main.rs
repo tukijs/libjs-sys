@@ -1,7 +1,7 @@
 use libjs_sys::ak::Utf16String;
 use libjs_sys::libjs_rust::api::{
-    CellRoot, ForeignCellSlot, Gc, Module, Promise, PromiseState, Realm, SourceCode,
-    SourceTextModule, Vm,
+    CellRoot, ForeignCellSlot, Gc, Module, PauseReason, Promise, PromiseState, Realm, ResumeMode,
+    Script, SourceCode, SourceTextModule, UpdateOriginalBindings, Utf16View, Vm,
 };
 
 use libjs_sys::ffi;
@@ -69,6 +69,127 @@ fn main() {
             .downcast::<Promise>()
             .expect("evaluation promise");
         assert!(matches!(promise.state(), PromiseState::Fulfilled));
+        // A VM embedded on this thread need not be LibJS's thread-default VM.
+        // Every debugger callback must receive its actual owner explicitly.
+        vm.enable_debugging();
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let sources = std::rc::Rc::new(std::cell::Cell::new(0));
+        let pauses = std::rc::Rc::new(std::cell::Cell::new(0));
+        let owner = &*vm as *const Vm as usize;
+        let poll_count = polls.clone();
+        vm.debugger().unwrap().set_host_poll_callback(move |vm| {
+            assert_eq!(vm as *const Vm as usize, owner);
+            poll_count.set(poll_count.get() + 1);
+        });
+        let source_count = sources.clone();
+        vm.debugger().unwrap().set_source_callback(move |vm, _| {
+            assert_eq!(vm as *const Vm as usize, owner);
+            source_count.set(source_count.get() + 1);
+        });
+        let pause_count = pauses.clone();
+        vm.debugger().unwrap().set_pause_callback(move |vm, pause| {
+            assert_eq!(pause.reason, PauseReason::Breakpoint);
+            assert_eq!(pause.source_range.as_ref().unwrap().start.line, 3);
+            let debugger = vm.debugger().unwrap();
+            let expression = Utf16String::from_utf8("value + 1");
+            let result = debugger
+                .evaluate_in_frame(
+                    vm,
+                    pause.execution_context(0),
+                    Utf16View::of_string(&expression),
+                    UpdateOriginalBindings::No,
+                )
+                .unwrap();
+            assert_eq!(result.as_f64(), 42.0);
+            pause_count.set(pause_count.get() + 1);
+            debugger.continue_execution(ResumeMode::Continue);
+        });
+        let filename = Utf16String::from_utf8("debugger-smoke.js");
+        let source = Utf16String::from_utf8(
+            "function nested(value) {\n    const local = value;\n    return local + 1;\n}\nnested(41);",
+        );
+        let positions = libjs_sys::libjs_rust::api::breakpoint_positions_for_source(
+            &source,
+            libjs_sys::libjs_rust::api::ProgramType::Script,
+            1,
+        );
+        let position = positions
+            .iter()
+            .find(|position| position.line == 3)
+            .unwrap();
+        vm.debugger()
+            .unwrap()
+            .add_breakpoint_at_position(
+                Utf16View::of_string(&filename),
+                position.line,
+                position.column,
+            )
+            .unwrap();
+        let script = Script::parse_with_filename(&vm, &source, realm, "debugger-smoke.js")
+            .unwrap_or_else(|_| panic!("debugger smoke parse failed"));
+        vm.run_script(script, None).unwrap();
+        assert!(polls.get() > 0);
+        assert!(sources.get() > 0);
+        assert_eq!(pauses.get(), 1);
+        vm.disable_debugging();
+
+        vm.enable_debugging();
+        let stages = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed_stages = stages.clone();
+        vm.debugger().unwrap().set_pause_callback(move |vm, pause| {
+            let stage = observed_stages.get();
+            let debugger = vm.debugger().unwrap();
+            let mode = match stage {
+                0 => {
+                    assert_eq!(pause.reason, PauseReason::Breakpoint);
+                    assert_eq!(pause.source_range.as_ref().unwrap().start.line, 4);
+                    ResumeMode::StepInto
+                }
+                1 => {
+                    assert_eq!(pause.reason, PauseReason::Step);
+                    assert_eq!(
+                        Utf16View::of_fly_string(&pause.execution_context(0).function_name())
+                            .to_utf8(),
+                        "nested"
+                    );
+                    ResumeMode::StepOut
+                }
+                2 => {
+                    assert_eq!(pause.reason, PauseReason::Step);
+                    ResumeMode::Continue
+                }
+                _ => panic!("unexpected debugger pause"),
+            };
+            observed_stages.set(stage + 1);
+            debugger.continue_execution(mode);
+        });
+        let source = Utf16String::from_utf8(
+            "function nested(value) {\n    return value + 1;\n}\nconst result = nested(41);\nif (result !== 42) throw new Error('wrong result');",
+        );
+        let positions = libjs_sys::libjs_rust::api::breakpoint_entry_positions_for_source(
+            &source,
+            libjs_sys::libjs_rust::api::ProgramType::Script,
+            1,
+        );
+        let position = positions
+            .iter()
+            .find(|position| position.line == 4)
+            .unwrap();
+        let filename = Utf16String::from_utf8("debugger-step.js");
+        vm.debugger()
+            .unwrap()
+            .add_breakpoint_at_position(
+                Utf16View::of_string(&filename),
+                position.line,
+                position.column,
+            )
+            .unwrap();
+        let script = Script::parse_with_filename(&vm, &source, realm, "debugger-step.js")
+            .unwrap_or_else(|_| panic!("step smoke parse failed"));
+        vm.run_script(script, None).unwrap();
+        assert_eq!(stages.get(), 3);
+        vm.disable_debugging();
+
         vm.pop_execution_context();
         drop(context);
         drop(root);
