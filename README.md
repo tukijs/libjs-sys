@@ -163,3 +163,31 @@ Tuki's primitive fast native calls extend the Rust native-function registry and
 contents, link order, or the archive recipe. A snapshot update requires a matching archive manifest even when its native machine
 code is unchanged. A change to a shared native layout or native symbol still requires
 matching rebuilt archives; a Rust source overlay does not bypass that requirement.
+
+## Debugger embedding
+
+The Rust API reuses LibJS's debugger for breakpoints, stepping, exception pauses,
+frame bindings, and direct evaluation in paused frames. Call `Vm::enable_debugging()`
+on the owning thread, install a pause callback, and call `continue_execution()`
+before that callback returns. Never access a VM from a socket thread.
+
+`Debugger::set_host_poll_callback()` services commands at existing debugger dispatch
+boundaries. It is inactive when debugging is disabled and suppresses recursive polls
+and pauses during host evaluation. `set_source_callback()` receives the owning VM
+and a reference-counted source when an executable is registered. These callbacks
+must not disable debugging or retain unrooted GC values.
+
+`add_breakpoint_at_position()` installs a position from
+`breakpoint_positions_for_source()` without temporarily sliding a breakpoint into
+an outer executable while an inner function is compiled lazily. `breakpoint_entry_positions_for_source()` reports the first emitted position on
+each line, so a line breakpoint stops before an initializer calls another function.
+`add_breakpoint_at_source_position()` restricts the position to one source, including
+evals that share a filename. The existing `add_breakpoint()` API keeps its
+position-sliding behavior. Steps across `await` follow the copied frame into its
+continuation and skip unrelated tasks.
+
+The native `tuki_heap_census()` and `tuki_heap_graph()` functions send borrowed UTF-8
+JSON to a synchronous sink on the owning thread. The census reports real allocator
+counts and sizes. The graph reports references and roots, but no per-node sizes,
+allocation stacks, or Firefox CoreDump snapshot serialization. Graph addresses are
+identifiers for that diagnostic capture, not live VM handles.

@@ -22,4 +22,6 @@ pub struct Breakpoint {
     pub filename: Utf16String,
     pub line: u32,
     pub column: Option<u32>,
+    /// An already resolved source position must not slide into a different executable.
+    pub exact_position: bool,
 }

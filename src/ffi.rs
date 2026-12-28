@@ -49,3 +49,11 @@ unsafe extern "C" {
     pub fn tuki_core_test_receiver_cancel(receiver: *mut c_void);
     pub fn tuki_core_test_defer_from_thread(receiver: *mut c_void);
 }
+
+/// Receives borrowed UTF-8 diagnostic JSON on the owning VM thread.
+pub type HeapJsonSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
+unsafe extern "C" {
+    pub fn tuki_heap_census(heap: *mut c_void, context: *mut c_void, sink: HeapJsonSink);
+    pub fn tuki_heap_graph(heap: *mut c_void, context: *mut c_void, sink: HeapJsonSink);
+}

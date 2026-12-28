@@ -1789,7 +1789,7 @@ impl Executable {
             .did_allocate_external_memory(executable.external_memory_size());
 
         if let Some(debugger) = vm.debugger() {
-            debugger.register_executable(executable);
+            debugger.register_executable(vm, executable);
         }
 
         executable

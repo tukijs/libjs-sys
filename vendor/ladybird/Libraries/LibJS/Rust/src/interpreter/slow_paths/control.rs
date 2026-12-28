@@ -120,8 +120,9 @@ pub fn debugger_check_breakpoint(vm: &Vm, pc: u32) {
         return;
     }
 
+    debugger.poll_host(vm);
     let executable = vm.current_executable();
-    debugger.register_executable(executable);
+    debugger.register_executable(vm, executable);
     let reason = if debugger.should_pause_on_next_bytecode_execution(&executable, pc) {
         Some(PauseReason::Entry)
     } else if executable.has_debugger_breakpoint_at(pc) {
@@ -135,6 +136,13 @@ pub fn debugger_check_breakpoint(vm: &Vm, pc: u32) {
     let did_pause = reason
         .is_some_and(|reason| debugger.pause_execution(vm, executable, pc, reason, None, false));
     debugger.set_did_pause_before_current_instruction(did_pause);
+    // An awaited frame is copied into its generator before it leaves the stack. Keep
+    // its step operation for that continuation, rather than stopping in another task.
+    if executable.bytecode().get(pc as usize)
+        == Some(&(crate::bytecode::instruction::OpCode::Await as u8))
+    {
+        debugger.will_await(vm.running_execution_context_ref());
+    }
 }
 
 /// Every dispatch table entry of an interrupted VM leads here, which stops the interpreter (see
