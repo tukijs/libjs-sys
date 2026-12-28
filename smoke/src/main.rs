@@ -133,6 +133,37 @@ fn main() {
         assert_eq!(pauses.get(), 1);
         vm.disable_debugging();
 
+        unsafe extern "C" fn receive_graph(
+            context: *mut std::ffi::c_void,
+            bytes: *const u8,
+            length: usize,
+        ) {
+            // SAFETY: The native adapter lends these bytes synchronously. The
+            // caller owns the output until tuki_heap_graph returns.
+            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+            output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
+        }
+        let mut graph_bytes = Vec::new();
+        // SAFETY: This thread owns the live VM and no native data escapes the callback.
+        unsafe {
+            ffi::tuki_heap_graph(
+                vm.heap().raw().cast(),
+                (&raw mut graph_bytes).cast(),
+                receive_graph,
+            );
+        }
+        let graph: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
+        let graph = graph.as_object().unwrap();
+        assert!(graph.len() > 1);
+        for (key, node) in graph {
+            if key == "stack_frames" {
+                continue;
+            }
+            assert!(node["cell_size"].as_u64().unwrap() > 0);
+            assert!(node["external_size"].as_u64().is_some());
+            assert!(node["cell_kind"].as_u64().unwrap() <= 5);
+        }
+
         vm.enable_debugging();
         let stages = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed_stages = stages.clone();

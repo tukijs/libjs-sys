@@ -17,7 +17,9 @@
 #include <LibCore/Timer.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <LibGC/BlockDescriptor.h>
 #include <LibGC/CAPI.h>
+#include <LibGC/CellTypeInfo.h>
 #include <LibGC/Heap.h>
 
 #include <algorithm>
@@ -341,7 +343,31 @@ void tuki_heap_graph(GCHeap* raw, void* context, TukiHeapJsonSink sink)
 {
     auto& heap = *reinterpret_cast<GC::Heap*>(raw);
     VERIFY(heap.is_on_owner_thread());
-    auto json = heap.dump_graph().serialized();
+    auto graph = heap.dump_graph();
+    AK::JsonObject sized_graph;
+    graph.for_each_member([&](auto const& key, auto const& value) {
+        if (key == "stack_frames"sv) {
+            sized_graph.set(key, value);
+            return;
+        }
+        // These addresses come from the collector's own stabilized walk. No VM
+        // allocation or collection occurs between that walk and these reads.
+        auto address = key.template to_number<FlatPtr>();
+        VERIFY(address.has_value());
+        auto const* cell = reinterpret_cast<GC::Cell const*>(address.value());
+        auto const& descriptor = GC::block_descriptor_for(cell);
+        VERIFY(descriptor.heap == &heap);
+        auto const& type = cell->type_info();
+        u64 external = 0;
+        if (cell->state() == GC::Cell::State::Live && type.external_memory_size)
+            external = type.external_memory_size(cell);
+        auto node = value.as_object();
+        node.set("cell_size"sv, static_cast<u64>(descriptor.cell_size));
+        node.set("external_size"sv, external);
+        node.set("cell_kind"sv, static_cast<u32>(type.kind));
+        sized_graph.set(key, move(node));
+    });
+    auto json = sized_graph.serialized();
     sink(context, json.bytes_as_string_view().characters_without_null_termination(), json.bytes_as_string_view().length());
 }
 }
