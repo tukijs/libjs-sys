@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "ladybird": "6a723286c2e4fe07ae6b2029812530e47e8799e7",
-  "release": "libjs-6a723286c2e4fe07ae6b2029812530e47e8799e7-9dde80708c36",
-  "recipe": "9dde80708c36117698637a58f218d3042452fe6f2dcd7ab5404469d5a9304e21",
+  "release": "libjs-6a723286c2e4fe07ae6b2029812530e47e8799e7-ca9a00e91dd1",
+  "recipe": "ca9a00e91dd160bef5adbdecbe7797145c88c3a8c47b87838c5b2244f8a26957",
   "targets": {}
 }

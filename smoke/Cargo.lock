@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "libjs-sys"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ak",
  "flate2",

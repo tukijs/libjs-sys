@@ -57,7 +57,9 @@ class PublicationTests(unittest.TestCase):
              patch.object(publish, "api", return_value={"tag_name": "tag", "draft": False}) as api:
             def finalize(*args):
                 self.assertEqual(pages.call_count, 2)
-                gh.assert_called_once_with("release", "upload", "tag", "dist/a", "--repo", "owner/repo")
+                gh.assert_called_once_with(
+                    "release", "upload", "tag", str(Path("dist") / "a"), "--repo", "owner/repo"
+                )
                 return {"tag_name": "tag", "draft": False}
             api.side_effect = finalize
             publish.publish("owner/repo", "tag", "rev", "recipe", "commit", Path("dist"))
